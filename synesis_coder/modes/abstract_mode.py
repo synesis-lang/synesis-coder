@@ -22,34 +22,44 @@ import logging
 import re
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from synesis.parser.bib_loader import parse_bibtex
 
+from synesis_coder import codebook
 from synesis_coder.block_assembler import (
+    absence_line,
+    absence_reason,
     assemble_items,
     assemble_source,
     count_item_blocks,
     dedupe_item_blocks,
     foreign_bibrefs,
+    with_absence,
 )
 from synesis_coder.debug_log import DebugRecorder, now_human
-from synesis_coder.llm_client import LLMClient
+from synesis_coder.llm_client import LLMClient, get_critique_connection, get_critique_model
 from synesis_coder.progress import BatchProgress
 from synesis_coder.project_loader import assert_input_keys_in_project, load_project
 from synesis_coder.prompt_builder import build_abstract_prompt, build_abstract_values_prompt
+from synesis_coder.run_state import RunReport, summary_line
 from synesis_coder.runtime_info import (
     campaign_summary,
     runtime_banner,
     warn_schema_fallbacks,
 )
+from synesis_coder.safe_paths import owned_by_other, per_key_path, safe_stem
 from synesis_coder.schema_builder import build_abstract_schema
 from synesis_coder.synr_io import safe_write_output
+from synesis_coder.token_usage import TokenUsage
 from synesis_coder.validator import (
     JsonFixAsync,
     make_json_fix_async,
     validate_and_fix_async,
 )
+from synesis_coder.verify import DEFAULT_ROUNDS as VERIFY_ROUNDS
+from synesis_coder.verify import DEFAULT_THRESHOLD as VERIFY_THRESHOLD
+from synesis_coder.verify import Verifier
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +148,7 @@ async def _generate_abstract_syn(
     json_schema ou a resposta não é JSON válido.
     """
     if llm_client.supports_json_schema():
-        schema = build_abstract_schema(ctx)
+        schema = build_abstract_schema(ctx, allow_absence=True)
         messages = build_abstract_values_prompt(ctx, bibref, abstract)
         data = await llm_client.call_json_async(
             messages, schema, temperature=0.0, context=context
@@ -146,7 +156,7 @@ async def _generate_abstract_syn(
         if data is not None:
             if "source" in data and "items" in data:
                 source_block = assemble_source(ctx, bibref, data["source"])
-                items_block = assemble_items(ctx, bibref, data)
+                items_block = assemble_items(ctx, bibref, data) or absence_line(data)
                 return source_block + "\n\n" + items_block
             # JSON válido, mas sem o envelope que este modo exige. Sem este
             # registro a queda para texto livre seria invisível: `call_json`
@@ -194,7 +204,7 @@ def abstract_json_fix(
     return make_json_fix_async(
         llm_client,
         build_abstract_values_prompt(ctx, bibref, text),
-        build_abstract_schema(ctx),
+        build_abstract_schema(ctx, allow_absence=True),
         _assemble,
         context,
     )
@@ -315,7 +325,8 @@ def is_complete_output(content: str) -> bool:
 
     - não carrega a marca de falha (Etapa 0);
     - tem ao menos um bloco SOURCE;
-    - tem ao menos um bloco ITEM.
+    - tem ao menos um bloco ITEM, ou uma ausência declarada com motivo (`# $absence:`), que é
+      uma conclusão (A2) e não deve ser recodificada na retomada.
 
     A terceira é o que impede o defeito descrito no Estudo §8.2: um registro que
     falhou por *zero ITEMs* grava um SOURCE completo e seria confundido com
@@ -324,7 +335,8 @@ def is_complete_output(content: str) -> bool:
     """
     if not content or is_failed_output(content):
         return False
-    return bool(_SOURCE_LINE.search(content)) and bool(_ITEM_LINE.search(content))
+    return bool(_SOURCE_LINE.search(content)) and (
+        bool(_ITEM_LINE.search(content)) or bool(absence_reason(content)))
 
 
 def completed_bibrefs(
@@ -357,8 +369,12 @@ def completed_bibrefs(
                 continue
             if is_complete_output(content):
                 # O nome do arquivo é a fonte do bibref; o SOURCE interno pode
-                # divergir se o arquivo foi editado à mão.
+                # divergir se o arquivo foi editado à mão. Exceção: chave com caracteres
+                # trocados por `safe_stem` (achado 1) só volta pelo SOURCE, e só quando o
+                # nome do arquivo é exatamente a forma segura dela.
                 done.add(path.stem)
+                done.update(b for b, chunk in _iter_records(content)
+                            if is_complete_output(chunk) and b != path.stem and safe_stem(b) == path.stem)
         return done
 
     if split_every:
@@ -493,6 +509,7 @@ async def _process_one_abstract(
     semaphore: asyncio.Semaphore,
     entry_index: int = 0,
     total_entries: int = 0,
+    verifier: Optional[Verifier] = None,
 ) -> Tuple[str, str, bool]:
     """Processa um abstract individual: prompt → LLM → validação.
 
@@ -530,6 +547,7 @@ async def _process_one_abstract(
             raw_syn, ctx, llm_client, annotation_key=annotation_key,
             recorder=llm_client.recorder, context=context,
             json_fix=abstract_json_fix(ctx, bibref, abstract, llm_client, context),
+            generation_messages=build_abstract_prompt(ctx, bibref, abstract),
         )
 
         # Loop degenerativo: modelos fracos re-emitem o mesmo ITEM até esgotar
@@ -557,13 +575,20 @@ async def _process_one_abstract(
                 + final_syn
             )
 
-        # Cobertura: a validação garante SINTAXE, não que algo foi anotado.
+        # Cobertura: a validação garante SINTAXE, não que algo foi anotado. Sem ITEM,
+        # só a ausência declarada (com motivo) conclui o registro; o motivo fica no
+        # arquivo, como comentário, para o pesquisador conferir.
         if success and count_item_blocks(final_syn) == 0:
-            success = False
-            logger.error(
-                "%s: no ITEM block generated — the record produced "
-                "no annotation at all (the .syn has only SOURCE).", bibref,
-            )
+            declared = absence_reason(raw_syn)
+            if declared:
+                final_syn = with_absence(final_syn, declared)
+                logger.info("%s: nothing to annotate (%s)", bibref, declared)
+            else:
+                success = False
+                logger.error(
+                    "%s: no ITEM block generated and no reason given — the record "
+                    "produced no annotation at all (the .syn has only SOURCE).", bibref,
+                )
 
         if llm_client.recorder is not None:
             corrections = sum(
@@ -577,6 +602,15 @@ async def _process_one_abstract(
                 items_generated=item_count,
                 corrections=corrections,
                 success=success,
+            )
+
+        # --verify (frente C): triagem, crítico só nos suspeitos e reparo.
+        if verifier is not None and success and count_item_blocks(final_syn) > 0:
+            final_syn, vsum = await verifier.verify(final_syn, bibref, ctx, abstract)
+            verifier.per_ref[bibref] = vsum
+            logger.info(
+                "%s: verify — %d ITEM(s), %d suspect(s), %d repaired, %d inconclusive",
+                bibref, vsum["items"], vsum["suspects"], vsum["repaired"], vsum["inconclusive"],
             )
 
         if success:
@@ -611,6 +645,8 @@ async def _process_batch(
     split_every: Optional[int] = None,
     accumulated_by_file: Optional[Dict[str, List[str]]] = None,
     positions: Optional[List[int]] = None,
+    report: Optional[RunReport] = None,
+    verifier: Optional[Verifier] = None,
 ) -> Tuple[int, int]:
     """Processa um batch de abstracts concorrentemente.
 
@@ -642,6 +678,8 @@ async def _process_batch(
         accumulated = []
     if accumulated_by_file is None:
         accumulated_by_file = {}
+    # Codebook interno: as referências deste lote não servem de exemplo a si mesmas
+    codebook.exclude(ctx, [e["bibref"] for e in entries])
     semaphore = asyncio.Semaphore(concurrent)
 
     total_ok = 0
@@ -650,18 +688,29 @@ async def _process_batch(
     # completam fora de ordem, e sem isto a ordem dos blocos no arquivo varia
     # entre execuções, tornando diffs inúteis e a retomada confusa.
     results: List[Optional[Tuple[str, str]]] = [None] * len(entries)
+    oks: List[bool] = [False] * len(entries)
 
     async def _run(position: int, entry: Dict[str, str]) -> None:
         nonlocal total_ok, total_fail
         bibref, output, success = await _process_one_abstract(
             entry["bibref"], entry["abstract"], ctx, llm_client, semaphore,
             entry_index=index_base + position, total_entries=total_entries,
+            **({"verifier": verifier} if verifier is not None else {}),
         )
         results[position] = (bibref, output)
+        oks[position] = success
         if success:
             total_ok += 1
         else:
             total_fail += 1
+        if report is not None:
+            # Progresso (ponto 5): a tarefa entra no relatório assim que termina; o arquivo
+            # só é gravado no fim do lote (ordem do .bib), e a linha final o registra.
+            n_now = count_item_blocks(output)
+            report.record(bibref, execution="completed" if success else "failed",
+                          structure="accepted" if success else "rejected", items=n_now,
+                          absence=absence_reason(output) if success and n_now == 0 else None,
+                          note="done; output written when the batch ends")
         if progress_callback:
             progress_callback(bibref, success)
 
@@ -670,12 +719,28 @@ async def _process_batch(
     await asyncio.gather(*(_run(i, e) for i, e in enumerate(entries)))
 
     all_outputs: List[Tuple[str, str]] = [r for r in results if r is not None]
+    collisions: set = set()
 
     # Gravar resultados. `safe_write_output` dá escrita atômica (tmp +
     # os.replace): uma interrupção nunca deixa arquivo truncado.
     if per_reference:
-        for bibref, output in all_outputs:
-            out_path = output_dir / f"{bibref}.syn"
+        for position, item in enumerate(results):
+            if item is None:
+                continue
+            bibref, output = item
+            # A chave vem do .bib: nunca vira caminho (achado 1 da revisão de 2026-12-09)
+            out_path = per_key_path(output_dir, bibref)
+            other = owned_by_other(out_path, bibref)
+            if other is not None:
+                # Nome já usado por outra chave: nunca apagar a anotação dela. O registro não
+                # foi gravado, então conta como falha no resumo, como no relatório.
+                logger.error("%s: %s already holds @%s; not overwritten", bibref, out_path.name, other)
+                collisions.add(bibref)
+                if oks[position]:
+                    oks[position] = False
+                    total_ok -= 1
+                    total_fail += 1
+                continue
             # overwrite=True: o arquivo é do próprio registro e a proteção
             # contra retrabalho é `--resume`, não confirmação por arquivo.
             safe_write_output(out_path, output + "\n", overwrite=True)
@@ -717,6 +782,49 @@ async def _process_batch(
         )
         logger.debug("Written: %s (%d records)", combined_path, len(accumulated))
 
+    # Relatório (A8): uma linha por registro, depois da gravação do lote.
+    if report is not None:
+        for position, item in enumerate(results):
+            if item is None:
+                continue
+            bibref, output = item
+            if per_reference:
+                where = per_key_path(output_dir, bibref)
+            elif split_every:
+                gp = positions[position] if positions else index_base + position
+                where = output_dir / split_filename(gp, split_every)
+            else:
+                where = output_dir / "annotations.syn"
+            n_items = count_item_blocks(output)
+            vsum = verifier.per_ref.get(bibref) if verifier is not None else None
+            interp, judged, vnote = None, None, None
+            if vsum is not None and verifier is not None:
+                judged = {"interpretation": f"critic:{getattr(verifier.critic, 'model', '?')}"}
+                vnote = (f"verify: {vsum['suspects']} suspect(s) of {vsum['items']}, "
+                         f"{vsum['repaired']} repaired, {vsum.get('unresolved', 0)} unresolved, "
+                         f"{vsum['inconclusive']} inconclusive")
+                if vsum.get("notes"):
+                    vnote += " | " + "; ".join(vsum["notes"])
+                if vsum["inconclusive"]:
+                    interp = "inconclusive"
+                elif vsum.get("unresolved"):
+                    # o crítico diverge acima do limiar e o reparo não melhorou: pendência
+                    # de leitura (fila `pending`), sem mudar o código de saída
+                    interp = "rejected"
+                elif vsum["suspects"]:
+                    interp = "accepted"
+            if bibref in collisions:
+                report.record(bibref, execution="failed", structure="rejected", items=n_items,
+                              note=f"not written: {where.name} belongs to another reference")
+                continue
+            if oks[position]:
+                report.record(bibref, structure="accepted", output=where, items=n_items,
+                              absence=absence_reason(output) if n_items == 0 else None,
+                              interpretation=interp, judged_by=judged, note=vnote)
+            else:
+                report.record(bibref, execution="failed", structure="rejected", output=where,
+                              items=n_items, note="failed record (marked for --resume)")
+
     return total_ok, total_fail
 
 
@@ -743,6 +851,10 @@ def process_abstract(
     split_every: Optional[int] = None,
     *,
     client: Optional[object] = None,
+    verify: bool = False,
+    verify_threshold: float = VERIFY_THRESHOLD,
+    verify_rounds: int = VERIFY_ROUNDS,
+    critic: Optional[object] = None,
 ) -> str:
     """Processa corpus .bib em lote, gerando anotações Synesis (.syn).
 
@@ -796,6 +908,8 @@ def process_abstract(
             resume=resume,
             split_every=split_every,
             client=client,
+            verify=verify, verify_threshold=verify_threshold, verify_rounds=verify_rounds,
+            critic=critic,
         )
     )
 
@@ -816,6 +930,10 @@ async def _process_abstract_async(
     resume: bool = False,
     split_every: Optional[int] = None,
     client: Optional[object] = None,
+    verify: bool = False,
+    verify_threshold: float = VERIFY_THRESHOLD,
+    verify_rounds: int = VERIFY_ROUNDS,
+    critic: Optional[object] = None,
 ) -> str:
     """Implementação assíncrona do processamento de abstracts.
 
@@ -885,6 +1003,18 @@ async def _process_abstract_async(
     ) if debug else None
     llm_client = client if client is not None else LLMClient(model=model, recorder=recorder)
     runtime_banner(llm_client, format=format, concurrent=concurrent)
+    report = RunReport.start(project_path, "abstract", [e["bibref"] for e in entries],
+                             model=getattr(llm_client, "model", None))
+    verifier: Optional[Verifier] = None
+    if verify:
+        # Crítico: modelo e conexão de crítica (podem ser outro provedor); gerador: o mesmo
+        # cliente da extração, que refaz o ITEM no reparo.
+        critic_client = critic if critic is not None else LLMClient(
+            model=get_critique_model(), **get_critique_connection())
+        verifier = Verifier(critic=critic_client, generator=llm_client,
+                            threshold=verify_threshold, rounds=verify_rounds)
+        logger.info("--verify: critic %s, threshold %.2f, up to %d repair round(s)",
+                    getattr(critic_client, "model", "?"), verify_threshold, verify_rounds)
 
     if recorder is not None:
         recorder.record_session_header(
@@ -1004,6 +1134,8 @@ async def _process_abstract_async(
             split_every=split_every,
             accumulated_by_file=accumulated_by_file,
             positions=positions_all[batch_start : batch_start + batch_size],
+            report=report,
+            verifier=verifier,
         )
         batch_elapsed = time.monotonic() - batch_started
         total_ok += ok
@@ -1045,6 +1177,32 @@ async def _process_abstract_async(
     )
     # Não emitir por logger: o sumário é o valor de RETORNO do modo, e a CLI o
     # imprime com click.echo. Logar aqui o mostraria duas vezes.
+    # Tokens do crítico do --verify: o resumo acima conta só o cliente da extração (que
+    # também faz os reparos). Sem esta linha o custo do --verify ficava invisível.
+    critic_usage = verifier.critic_usage() if verifier is not None else None
+    critic_line = ""
+    if verifier is not None:
+        if critic_usage is not None:
+            critic_line = "critic " + critic_usage.summary_line()
+        elif verifier.critic_shares_generator:
+            critic_line = "critic tokens counted with the generator (same client)"
+        else:
+            critic_line = "critic tokens not available"
+        vs = verifier.stats
+        summary += (f"\nVerify: {vs['items']} ITEM(s), {vs['suspects']} suspect(s), "
+                    f"{vs['repaired']} repaired, {vs['kept']} kept ({vs['unresolved']} above threshold), "
+                    f"{vs['inconclusive']} inconclusive"
+                    f" (critic {getattr(verifier.critic, 'model', '?')})"
+                    f"\n  {critic_line}")
+    usage_extra: Dict[str, Any] = {}
+    gen_usage = getattr(llm_client, "usage", None)
+    if isinstance(gen_usage, TokenUsage):
+        usage_extra["generator"] = gen_usage.as_dict()
+    if isinstance(critic_usage, TokenUsage):
+        usage_extra["critic"] = critic_usage.as_dict()
+    run_summary = report.finish(extra={"usage": usage_extra} if usage_extra else None)
+    if report.enabled:
+        summary += "\n" + summary_line(run_summary) + f"\n  {report.run_dir}"
 
     # Gravar relatório de debug (--debug)
     if recorder is not None:
@@ -1052,7 +1210,8 @@ async def _process_abstract_async(
             total_chunks=total,
             total_ok=total_ok,
             total_fail=total_fail,
-            tokens_line=llm_client.usage.summary_line(),
+            tokens_line=llm_client.usage.summary_line()
+            + (f" || {critic_line}" if critic_line else ""),
             elapsed=elapsed,
             validation="✅ OK" if total_fail == 0 else "⚠️ WITH FAILURES",
             output_file=(
@@ -1070,7 +1229,8 @@ async def _process_abstract_async(
             f"# input: {bib_path.name}\n"
             f"# total: {total} | OK: {total_ok} | failures: {total_fail}\n"
             f"# {llm_client.usage.summary_line()}\n"
-            f"# time: {elapsed:.1f}s\n"
+            + (f"# {critic_line}\n" if critic_line else "")
+            + f"# time: {elapsed:.1f}s\n"
         )
         return header + "\n" + summary
 

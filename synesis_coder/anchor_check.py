@@ -12,7 +12,7 @@ Delegar isso ao crítico gasta uma chamada paga para responder pior.
 O critério é o de `dashboard_davi_evidence_contract`: ancoragem **factual**, não
 literalidade byte-a-byte. Aspas tipográficas, espaçamento e travessões variam
 entre extrator e fonte sem que isso constitua defeito de anotação — por isso a
-comparação usa a mesma normalização de `critique_mode._locate_excerpt`
+comparação usa a mesma normalização de `evidence.locate_excerpt`
 (declarada em NORMALIZATION; `literal=True` compara sem normalizar).
 
 Três estados por citação (correção D-2, 2026-11-20): `found`, `not_found` e
@@ -28,10 +28,8 @@ from __future__ import annotations
 import re
 from typing import Iterator, NamedTuple, Optional
 
-from synesis_coder.modes.critique_mode import (
-    _extract_abstract_from_bib,
-    _locate_excerpt,
-)
+from synesis_coder.evidence import extract_abstract_from_bib as _extract_abstract_from_bib
+from synesis_coder.evidence import locate_excerpt as _locate_excerpt
 
 _ITEM_RE = re.compile(r"^ITEM\s+@(\S+)\s*$")
 _END_ITEM_RE = re.compile(r"^END ITEM\s*$")

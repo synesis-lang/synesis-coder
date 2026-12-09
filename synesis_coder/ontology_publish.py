@@ -27,11 +27,13 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
 import synesis
 
+from synesis_coder.errors import CoderError
 from synesis_coder.project_loader import (
+    _read_project_files,
     _resolve_template_path,
     bibliography_kwargs,
     project_include_files,
@@ -103,25 +105,86 @@ def _sha(path: Path) -> Optional[str]:
         return None
 
 
+class InputsChanged(CoderError, RuntimeError):
+    """Uma entrada do projeto (ou o destino) mudou durante a execução; nada foi gravado.
+
+    Subclasse de RuntimeError (quem já a tratava como tal continua funcionando); a linha
+    de comando a distingue para sair com o código 4 (conflito), e não 1 (erro). Erro
+    estruturado C010 (`errors.py`).
+    """
+
+    code = "C010"
+
+
 @dataclass
 class InputSnapshot:
-    """Hashes de tudo o que a geração e a validação usaram."""
+    """Hashes de tudo o que a geração e a validação usaram (REQ-FAS-24).
+
+    - **Bytes lidos:** o chamador toma `before_load()` ANTES de `load_project` e o
+      passa a `take`. Antes, os hashes eram calculados depois da carga, sobre uma
+      releitura: um arquivo alterado entre a carga e o instantâneo passava sem ser
+      visto. Se ele mudar entre `before_load` e a carga, a publicação acusa conflito
+      (o lado seguro).
+    - **Destino:** o hash é sempre o do momento de `take`, porque a recuperação do
+      manifesto pode ter concluído antes uma gravação legítima nele.
+    - **Conjunto de arquivos:** `files` guarda os arquivos que cada INCLUDE
+      selecionava; `changed()` expande de novo os INCLUDE, e um arquivo novo
+      selecionado (ou removido) conta como mudança. Antes, só os caminhos já
+      conhecidos eram reconferidos.
+    """
 
     destination: Path
     hashes: Dict[Path, Optional[str]]
+    project_path: Optional[Path] = None
+    files: FrozenSet[Path] = frozenset()
+
+    @staticmethod
+    def _inputs(project_path: Path) -> Set[Path]:
+        """O .synp, o template e os arquivos selecionados pelos INCLUDE."""
+        content = project_path.read_text(encoding="utf-8")
+        files = _read_project_files(project_path)
+        template = (Path(files.template_path) if files is not None and files.template_path is not None
+                    else _resolve_template_path(content, project_path.parent))
+        paths: Set[Path] = {project_path, template.resolve()}
+        paths.update(Path(i["path"]).resolve() for i in project_include_files(project_path))
+        return paths
 
     @classmethod
-    def take(cls, project_path: Path, destination: Destination) -> "InputSnapshot":
+    def before_load(cls, project_path: Path) -> Dict[Path, Optional[str]]:
+        """Hashes das entradas, tomados antes de `load_project`."""
         project_path = Path(project_path).resolve()
-        content = project_path.read_text(encoding="utf-8")
-        paths: Set[Path] = {project_path, _resolve_template_path(content, project_path.parent).resolve()}
-        paths.update(i["path"] for i in project_include_files(project_path))
-        paths.add(destination.path)
-        return cls(destination=destination.path, hashes={p: _sha(p) for p in sorted(paths)})
+        return {p: _sha(p) for p in sorted(cls._inputs(project_path))}
+
+    @classmethod
+    def take(
+        cls,
+        project_path: Path,
+        destination: Destination,
+        before: Optional[Dict[Path, Optional[str]]] = None,
+    ) -> "InputSnapshot":
+        project_path = Path(project_path).resolve()
+        inputs = cls._inputs(project_path)
+        hashes: Dict[Path, Optional[str]] = {p: _sha(p) for p in inputs}
+        if before:
+            # Os bytes que a carga leu: os de antes dela, não uma releitura.
+            hashes.update(before)
+        hashes[destination.path] = _sha(destination.path)
+        return cls(
+            destination=destination.path,
+            hashes=dict(sorted(hashes.items())),
+            project_path=project_path,
+            files=frozenset(inputs | set(before or {})),
+        )
 
     def changed(self) -> Tuple[bool, List[Path]]:
-        """(o destino mudou?, outras entradas que mudaram)."""
+        """(o destino mudou?, outras entradas que mudaram, foram removidas ou surgiram)."""
         changed = [p for p, h in self.hashes.items() if _sha(p) != h]
+        if self.project_path is not None:
+            try:
+                now = self._inputs(self.project_path)
+            except OSError:
+                now = set()
+            changed.extend(sorted(now - self.files - set(self.hashes)))
         return self.destination in changed, [p for p in changed if p != self.destination]
 
 

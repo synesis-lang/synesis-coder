@@ -39,13 +39,13 @@ from pathlib import Path
 from typing import Optional
 
 from synesis_coder.block_assembler import assemble_items
-from synesis_coder.llm_client import LLMClient, get_critique_connection
+from synesis_coder.llm_client import LLMClient, get_critique_connection, get_critique_model
 from synesis_coder.modes.critique_mode import (
     _critique_tags,
     _extract_item_blocks_with_bibrefs,
     _get_source_text,
     _resolve_project,
-    _score_of,
+    _score_or_none,
 )
 from synesis_coder.progress import BatchProgress
 from synesis_coder.project_loader import load_project
@@ -54,6 +54,7 @@ from synesis_coder.prompt_builder import (
     build_item_refinement_values_prompt,
 )
 from synesis_coder.revision_vocab import reserved_field_collisions
+from synesis_coder.run_state import RunReport, summary_line
 from synesis_coder.runtime_info import runtime_banner
 from synesis_coder.schema_builder import build_item_schema
 from synesis_coder.synr_io import _END_ITEM, _ITEM_START, safe_write_output
@@ -89,6 +90,9 @@ class RefineResult:
     initial_score: float
     trace: list[IterationRecord] = field(default_factory=list)
     improved: bool = False
+    # O crítico falhou ou não deu nota legível (no início ou num candidato): a
+    # versão mantida é a última julgada, e o ITEM não conta como avaliado.
+    inconclusive: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -175,11 +179,22 @@ async def _refine_single_item(
     async with semaphore:
         source_text = _get_source_text(item_block, bibref, ctx)
 
-        # Score inicial (baseline). Se o critique falhar, trata como 0 (sem suspeita).
+        # Score inicial (baseline). Sem julgamento legível, o ITEM fica como está e
+        # inconclusivo: antes, a falha virava nota 0,0, isto é, "sem suspeita".
         initial_tags = await _critique_tags(
             item_block, bibref, ctx, critique_client, source_text=source_text
         )
-        initial_score = _score_of(initial_tags) if initial_tags else 0.0
+        initial = _score_or_none(initial_tags)
+        if initial is None:
+            _log.warning(
+                "ITEM @%s: the critique failed or gave no readable score — kept as is, inconclusive",
+                bibref,
+            )
+            return RefineResult(
+                bibref=bibref, final_block=item_block, final_score=0.0,
+                initial_score=0.0, trace=[], improved=False, inconclusive=True,
+            )
+        initial_score = initial
 
         best_block = item_block
         best_score = initial_score
@@ -187,6 +202,7 @@ async def _refine_single_item(
         current_tags = initial_tags
         history = {_normalize_block(item_block)}
         trace = [IterationRecord(0, initial_score)]
+        inconclusive = False
 
         for it in range(1, max_iter + 1):
             if best_score < suspicion_threshold:
@@ -231,7 +247,16 @@ async def _refine_single_item(
             cand_tags = await _critique_tags(
                 candidate, bibref, ctx, critique_client, source_text=source_text
             )
-            cand_score = _score_of(cand_tags) if cand_tags else best_score
+            judged = _score_or_none(cand_tags)
+            if judged is None:
+                _log.warning(
+                    "ITEM @%s iter %d: the critique of the candidate failed or gave no readable "
+                    "score — keeping the previous version, inconclusive",
+                    bibref, it,
+                )
+                inconclusive = True
+                break
+            cand_score = judged
             trace.append(IterationRecord(it, cand_score))
 
             if cand_score >= best_score:
@@ -251,6 +276,7 @@ async def _refine_single_item(
             initial_score=initial_score,
             trace=trace,
             improved=_normalize_block(best_block) != _normalize_block(item_block),
+            inconclusive=inconclusive,
         )
 
 
@@ -313,10 +339,13 @@ def _build_metrics_header(
     no caminho de correção.
     """
     total = len(results)
-    entered = sum(1 for r in results if r.initial_score >= suspicion_threshold)
+    inconclusive = sum(1 for r in results if r.inconclusive)
+    # Só os ITEMs com nota inicial legível (trace não vazio) entram nas médias.
+    judged = [r for r in results if r.trace]
+    entered = sum(1 for r in judged if r.initial_score >= suspicion_threshold)
     improved = sum(1 for r in results if r.improved)
-    iters = [len(r.trace) - 1 for r in results]  # nº de re-extrações executadas
-    iters_mean = (sum(iters) / total) if total else 0.0
+    iters = [len(r.trace) - 1 for r in judged]  # nº de re-extrações executadas
+    iters_mean = (sum(iters) / len(judged)) if judged else 0.0
     reductions = [r.initial_score - r.final_score for r in results if r.improved]
     reduction_mean = (sum(reductions) / len(reductions)) if reductions else 0.0
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -335,14 +364,18 @@ def _build_metrics_header(
         "# $metrics.refine.items_entered_loop.formula: ITEMs com score inicial >= threshold",
         f"# $metrics.refine.items_improved: {improved}",
         "# $metrics.refine.items_improved.formula: ITEMs whose best version differs from the original",
+        f"# $metrics.refine.items_inconclusive: {inconclusive}",
+        "# $metrics.refine.items_inconclusive.formula: ITEMs whose critique failed or gave no readable score (kept at the last judged version)",
         f"# $metrics.refine.iterations_mean: {iters_mean:.3f}",
-        "# $metrics.refine.iterations_mean.formula: media de re-extracoes executadas por ITEM",
+        "# $metrics.refine.iterations_mean.formula: media de re-extracoes executadas por ITEM com nota inicial legivel",
         f"# $metrics.refine.score_reduction_mean: {reduction_mean:.3f}",
         "# $metrics.refine.score_reduction_mean.formula: media de (score_inicial - score_final) sobre ITEMs melhorados",
         "# --- Trace por ITEM (score de suspeicao por iteracao) ---",
     ]
     for r in results:
-        trace_str = " -> ".join(f"{rec.score:.2f}" for rec in r.trace)
+        trace_str = " -> ".join(f"{rec.score:.2f}" for rec in r.trace) or "n/a"
+        if r.inconclusive:
+            trace_str += " (inconclusive: critique failed)"
         lines.append(f"# $refine.@{r.bibref}.trace: {trace_str}")
 
     return "\n".join(lines)
@@ -463,7 +496,7 @@ async def _process_refine_async(
     # Isso concretiza a independência epistêmica: crítico pode rodar em
     # provedor/família distinta do gerador. Sem vars CRITIQUE_* de conexão,
     # ambos usam a conexão global (comportamento atual).
-    critique_client = LLMClient(model=critique_model, **get_critique_connection())
+    critique_client = LLMClient(model=critique_model or get_critique_model(), **get_critique_connection())
     refine_client = LLMClient(model=refine_model)
     runtime_banner(refine_client, format=format, concurrent=concurrent)
 
@@ -497,8 +530,20 @@ async def _process_refine_async(
     )
 
     items_improved = sum(1 for r in results if r.improved)
+    items_inconclusive = sum(1 for r in results if r.inconclusive)
+
+    # Relatório (A8): uma linha por ITEM.
+    seen: dict = {}
+    task_ids = []
+    for r in results:
+        seen[r.bibref] = seen.get(r.bibref, 0) + 1
+        task_ids.append(f"{r.bibref}#{seen[r.bibref]}")
+    report = RunReport.start(resolved_project, "refine", task_ids,
+                             model=getattr(refine_client, "model", None))
+    critic = {"interpretation": f"critic:{getattr(critique_client, 'model', '?')}"}
     _log.info(
-        "Refine finished: %d/%d ITEMs improved", items_improved, total_items,
+        "Refine finished: %d/%d ITEMs improved; %d inconclusive",
+        items_improved, total_items, items_inconclusive,
     )
 
     # Reconstruir o .syn com os blocos refinados + cabeçalho de métricas.
@@ -513,6 +558,15 @@ async def _process_refine_async(
         output_path = syn_path.with_name(syn_path.stem + "_refined.syn")
     output_path = Path(output_path).resolve()
     safe_write_output(output_path, final_content, overwrite=overwrite, backup=backup)
+    for task, r in zip(task_ids, results):
+        if r.inconclusive:
+            report.record(task, interpretation="inconclusive", judged_by=critic, output=output_path,
+                          note="critique failed; kept at the last judged version")
+        else:
+            report.record(task, interpretation="accepted" if r.final_score < suspicion_threshold
+                          else "rejected", judged_by=critic, output=output_path,
+                          note="improved" if r.improved else None)
+    run_summary = report.finish()
 
     elapsed = time.monotonic() - start_time
 
@@ -525,19 +579,23 @@ async def _process_refine_async(
         f"Refine finished in {elapsed:.1f}s\n"
         f"  Input:      {syn_path.name}\n"
         f"  Output:     {output_path}\n"
-        f"  ITEMs:      {total_items} total | {items_improved} improved\n"
+        f"  ITEMs:      {total_items} total | {items_improved} improved"
+        f" | {items_inconclusive} inconclusive\n"
         f"  Critic:     {critique_client.model}\n"
         f"  Generator:  {refine_client.model}\n"
         f"  Iterations: max {max_iter} | threshold {suspicion_threshold}\n"
         f"  tokens: in {total_in} | out {total_out} | calls {total_calls}"
     )
+    if report.enabled:
+        summary += f"\n  {summary_line(run_summary)}\n  {report.run_dir}"
 
     if format == "verbose":
         header = (
             f"# synesis-coder refine\n"
             f"# input: {syn_path.name}\n"
             f"# output: {output_path.name}\n"
-            f"# ITEMs: {total_items} | improved: {items_improved}\n"
+            f"# ITEMs: {total_items} | improved: {items_improved}"
+            f" | inconclusive: {items_inconclusive}\n"
             f"# critic: {critique_client.model} | generator: {refine_client.model}\n"
         )
         return header + "\n" + summary

@@ -38,6 +38,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from synesis_coder.errors import CoderError
+
 MANIFEST_VERSION = 1
 
 # Estados de execução (campo `status` do manifesto)
@@ -227,7 +229,9 @@ class Manifest:
 # ---------------------------------------------------------------------------
 
 
-class ManifestConflict(RuntimeError):
+class ManifestConflict(CoderError, RuntimeError):
+    code = "C011"
+
     """O destino não tem nem o hash de antes nem o de depois de um 'aplicando'."""
 
 

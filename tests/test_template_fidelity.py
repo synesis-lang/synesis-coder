@@ -104,6 +104,10 @@ END ITEM
 
 
 def _project(tmp_path: Path, with_annotations: bool) -> Path:
+    # uma pasta por projeto: as duas fixtures recebem o mesmo tmp_path, e um ann.syn solto
+    # (sem INCLUDE) torna o projeto inválido para o compilador
+    tmp_path = tmp_path / ("with" if with_annotations else "empty")
+    tmp_path.mkdir(exist_ok=True)
     (tmp_path / "mini.synt").write_text(TEMPLATE, encoding="utf-8")
     (tmp_path / "refs.bib").write_text(BIB, encoding="utf-8")
     includes = 'INCLUDE BIBLIOGRAPHY "refs.bib"\n'

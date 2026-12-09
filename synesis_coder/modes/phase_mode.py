@@ -53,6 +53,7 @@ from synesis_coder.phases import (
     phase_connection,
     phase_output,
 )
+from synesis_coder.prompt_builder import build_ontology_prompt
 from synesis_coder.runtime_info import warn_schema_fallbacks
 from synesis_coder.syno_merge import (
     Block,
@@ -270,6 +271,7 @@ async def _generate_one(
             candidate = "".join(merge_block(existing, keep).lines)
         final, ok = await validate_ontology_entry_async(
             candidate, gen_ctx, client, ontology_key=f"ontology_{code}.syno",
+            generation_messages=build_ontology_prompt(gen_ctx, code, semantic),
         )
         return code, final, ok, "" if ok else "the block did not pass template validation"
 

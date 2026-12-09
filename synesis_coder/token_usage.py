@@ -169,6 +169,19 @@ class TokenUsage:
             parts.append(f"schema-fallbacks {self.schema_fallbacks}")
         return " | ".join(parts)
 
+    def as_dict(self) -> dict:
+        """Contadores em dicionário (para o `summary.json` e a saída `--json`)."""
+        with self._lock:
+            return {
+                "input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens,
+                "cache_write_tokens": self.cache_write_tokens,
+                "cache_read_tokens": self.cache_read_tokens,
+                "total_tokens": self.total_prompt_tokens + self.output_tokens,
+                "api_calls": self.api_calls,
+                "corrections": self.corrections,
+            }
+
     def reset(self) -> None:
         """Reinicia todos os contadores."""
         with self._lock:

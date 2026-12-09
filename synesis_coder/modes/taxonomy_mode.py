@@ -37,6 +37,7 @@ from synesis_coder.modes.ontology_mode import _build_semantic_ctx, _generate_ont
 from synesis_coder.modes.phase_mode import _input_hash, _phase_ctx, ensure_occurrences
 from synesis_coder.ontology_publish import validate_changes
 from synesis_coder.phase_run import PhaseRun
+from synesis_coder.prompt_builder import build_ontology_prompt
 from synesis_coder.runtime_info import warn_schema_fallbacks
 from synesis_coder.syno_merge import concept_key, merge_into_syno
 from synesis_coder.validator import validate_ontology_entry_async
@@ -503,7 +504,8 @@ async def run_taxonomy(run: PhaseRun) -> str:
                 if justification_field and parent.justification:
                     block = _add_lines(block, [f"    {justification_field}: {parent.justification}"])
                 final, ok = await validate_ontology_entry_async(
-                    block, gen_ctx, client, ontology_key=f"ontology_{parent.key}.syno")
+                    block, gen_ctx, client, ontology_key=f"ontology_{parent.key}.syno",
+                    generation_messages=build_ontology_prompt(gen_ctx, parent.name, semantic))
                 return parent.key, final if ok else None, "" if ok else "the new parent's block is invalid in the template"
 
         budget = {"left": int(opts["max_calls"]) - calls}

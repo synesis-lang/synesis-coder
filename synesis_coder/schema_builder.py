@@ -95,51 +95,62 @@ def bundle_groups(ctx: dict) -> List[Tuple[str, Tuple[str, ...], bool]]:
     return groups
 
 
-def build_abstract_schema(ctx: dict) -> dict:
+# Chave do motivo de ausência no envelope JSON (A2). Obrigatória quando a ausência
+# é permitida: o modo `strict` do caminho OpenAI exige todo campo em `required`.
+ABSENCE_KEY = "absence_reason"
+
+
+def _items_and_absence(item_object: dict, allow_absence: bool) -> Tuple[dict, dict]:
+    """Propriedades `items` (e, se permitido, `absence_reason`) do envelope."""
+    props: dict = {
+        "items": {"type": "array", "minItems": 0 if allow_absence else 1, "items": item_object},
+    }
+    if allow_absence:
+        props[ABSENCE_KEY] = {"type": "string"}
+    return props, ({ABSENCE_KEY: True} if allow_absence else {})
+
+
+def build_abstract_schema(ctx: dict, allow_absence: bool = False) -> dict:
     """Monta o JSON Schema do envelope SOURCE + items para o modo abstract.
 
     O LLM preenche `source` (campos do SOURCE) e `items` (array de objetos-ITEM)
     em uma única chamada. O assembler reconstrói os dois blocos separadamente.
+
+    `allow_absence=True` (abstract, dataset): `items` pode vir vazio, com o motivo em
+    `absence_reason`. Sem ele, o esquema exigia ao menos um ITEM e forçava o modelo
+    a inventar uma anotação quando a fonte não tinha nada a anotar.
     """
     source_object = _scope_object_schema(ctx["source_fields"], ctx.get("required_source", []))
     item_object = _scope_object_schema(
         ctx["item_fields"], ctx["required_item"], bundle_groups(ctx)
     )
+    props, extra = _items_and_absence(item_object, allow_absence)
     return {
         "type": "object",
-        "properties": {
-            "source": source_object,
-            "items": {
-                "type": "array",
-                "minItems": 1,
-                "items": item_object,
-            },
-        },
-        "required": ["source", "items"],
+        "properties": {"source": source_object, **props},
+        "required": ["source", "items", *extra],
         "additionalProperties": False,
     }
 
 
-def build_item_schema(ctx: dict) -> dict:
+def build_item_schema(ctx: dict, allow_absence: bool = False) -> dict:
     """Monta o JSON Schema do envelope multi-ITEM para um chunk/documento.
 
     Um chunk gera N ITEMs; o topo é, portanto, `{"items": [obj, ...]}` em que
     cada `obj` segue o schema de um ITEM. O caminho de 1 ITEM (modo item) é o
     caso degenerado N=1.
+
+    `allow_absence=True` (item, document): ver build_abstract_schema. O refine usa o
+    padrão (False): ali uma lista vazia apagaria o ITEM que se quer corrigir.
     """
     item_object = _scope_object_schema(
         ctx["item_fields"], ctx["required_item"], bundle_groups(ctx)
     )
+    props, extra = _items_and_absence(item_object, allow_absence)
     return {
         "type": "object",
-        "properties": {
-            "items": {
-                "type": "array",
-                "minItems": 1,
-                "items": item_object,
-            }
-        },
-        "required": ["items"],
+        "properties": props,
+        "required": ["items", *extra],
         "additionalProperties": False,
     }
 

@@ -24,10 +24,27 @@ import logging
 import re
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 from synesis_coder.critique_taxonomy import VALID_REASONS, validate_reason
-from synesis_coder.llm_client import LLMClient, get_critique_connection
+
+# Texto-fonte (A6): as funções moraram aqui, privadas; agora são públicas em
+# evidence.py. Os nomes antigos continuam importáveis deste módulo (cli, refine,
+# testes, synesis-skill): reexport intencional.
+from synesis_coder.evidence import (  # noqa: F401
+    extract_abstract_from_bib as _extract_abstract_from_bib,
+)
+from synesis_coder.evidence import (  # noqa: F401
+    item_quotation as _extract_item_text,
+)
+from synesis_coder.evidence import (  # noqa: F401
+    locate_excerpt as _locate_excerpt,
+)
+from synesis_coder.evidence import (  # noqa: F401
+    normalize_for_match as _normalize_for_match,
+)
+from synesis_coder.evidence import quotation_fields  # noqa: F401
+from synesis_coder.llm_client import LLMClient, get_critique_connection, get_critique_model
 from synesis_coder.progress import BatchProgress
 from synesis_coder.project_loader import load_project
 from synesis_coder.prompt_builder import build_critique_prompt
@@ -38,6 +55,7 @@ from synesis_coder.revision_vocab import (
     reserved_field_collisions,
     resolve_sensitivity,
 )
+from synesis_coder.run_state import RunReport, summary_line
 from synesis_coder.runtime_info import runtime_banner
 from synesis_coder.synr_io import (
     _END_ITEM,
@@ -56,80 +74,9 @@ DEFAULT_SUSPICION_THRESHOLD = 0.20
 # Regex para parse de resposta sem prefixo # $ (fallback)
 _PLAIN_TAG_RE = re.compile(r"^([\w.]+)\s*:\s*(.+)$")
 
-# O trecho do ITEM está nos campos QUOTATION do template — o nome varia por
-# projeto (`text`, `citation`, `trecho`...). O padrão é montado por campo.
-_QUOTE_VALUE = r"^\s*{name}\s*:\s*(.+?)(?=\n\s*[a-zA-Z_]+\s*:|\n\s*END ITEM|\Z)"
-
-# Regex simples para extrair abstract de BibTeX
-_BIB_ABSTRACT_RE = re.compile(
-    r"abstract\s*=\s*\{((?:[^{}]|\{[^{}]*\})*)\}",
-    re.IGNORECASE | re.DOTALL,
-)
-
-
 # ---------------------------------------------------------------------------
 # Extração de texto-fonte
 # ---------------------------------------------------------------------------
-
-
-def quotation_fields(ctx: Optional[dict]) -> list[str]:
-    """Campos QUOTATION do ITEM, pelo TIPO no template (ordem do template).
-
-    Sem template conhecido, cai no nome tradicional `text`. Antes, o trecho era
-    procurado só num campo chamado `text`: com `citation` ou `trecho` (25
-    templates dos estudos de caso), o crítico perdia o escopo do ITEM e voltava
-    a avaliar contra o abstract inteiro.
-    """
-    nomes = [
-        name for name, spec in ((ctx or {}).get("item_fields") or {}).items()
-        if getattr(getattr(spec, "type", None), "name", "") == "QUOTATION"
-    ]
-    return nomes or ["text"]
-
-
-def _extract_item_text(item_block: str, ctx: Optional[dict] = None) -> str:
-    """Extrai o trecho do ITEM: o primeiro campo QUOTATION preenchido (pelo tipo)."""
-    for name in quotation_fields(ctx):
-        m = re.search(_QUOTE_VALUE.format(name=re.escape(name)), item_block,
-                      re.MULTILINE | re.DOTALL | re.IGNORECASE)
-        if m and m.group(1).strip():
-            return m.group(1).strip()
-    return ""
-
-
-def _extract_abstract_from_bib(bibref: str, bib_content: str) -> Optional[str]:
-    """Extrai o abstract de uma entrada BibTeX dado o bibref.
-
-    Procura a entrada `@type{bibref, ...}` no conteúdo .bib e extrai o campo
-    `abstract = {...}`. Suporta chaves balanceadas de um nível.
-
-    Args:
-        bibref: Chave BibTeX (ex: "smith2024").
-        bib_content: Conteúdo completo do arquivo .bib.
-
-    Returns:
-        Texto do abstract, ou None se não encontrado.
-    """
-    # Localizar a entrada com a chave bibref
-    entry_pattern = re.compile(
-        rf"@\w+\s*\{{\s*{re.escape(bibref)}\s*,",
-        re.IGNORECASE,
-    )
-    m = entry_pattern.search(bib_content)
-    if not m:
-        return None
-
-    # Extrair o bloco da entrada (até a próxima @ de nível raiz)
-    start = m.start()
-    next_entry = re.search(r"\n@\w+\s*\{", bib_content[m.end():])
-    end = m.end() + next_entry.start() if next_entry else len(bib_content)
-    entry_text = bib_content[start:end]
-
-    # Extrair campo abstract
-    abstract_m = _BIB_ABSTRACT_RE.search(entry_text)
-    if abstract_m:
-        return abstract_m.group(1).strip()
-    return None
 
 
 def _get_source_text(item_block: str, bibref: str, ctx: dict) -> str:
@@ -158,73 +105,6 @@ def _get_source_text(item_block: str, bibref: str, ctx: dict) -> str:
 
 # Chars de abstract mantidos de cada lado do trecho, como contexto de orientação.
 CONTEXT_WINDOW_CHARS = 300
-
-
-def _normalize_for_match(s: str) -> str:
-    """Normaliza texto para busca tolerante a espaçamento, aspas e escapes LaTeX.
-
-    Deve espelhar exatamente a normalização feita em `_locate_excerpt` sobre o
-    abstract — se as duas divergirem, o casamento falha em silêncio.
-    """
-    s = s.replace("’", "'").replace("‘", "'")
-    s = s.replace("“", '"').replace("”", '"')
-    s = s.replace("—", "-").replace("–", "-")
-    s = s.replace("\\", "")  # escape LaTeX do .bib: BM\&FBOVESPA → BM&FBOVESPA
-    return re.sub(r"\s+", " ", s).strip().lower()
-
-
-def _locate_excerpt(abstract: str, excerpt: str) -> Optional[tuple[int, int]]:
-    """Localiza o trecho no abstract, tolerando espaçamento e aspas tipográficas.
-
-    Returns:
-        (start, end) em índices do abstract ORIGINAL, ou None se não localizado.
-    """
-    if not abstract or not excerpt:
-        return None
-
-    # Mapa de índices: posição na string normalizada → posição na original.
-    norm_chars: list[str] = []
-    index_map: list[int] = []
-    prev_space = False
-    for i, ch in enumerate(abstract):
-        c = ch
-        if c in "’‘":
-            c = "'"
-        elif c in "“”":
-            c = '"'
-        elif c in "—–":
-            c = "-"
-        elif c == "\\":
-            # Escape LaTeX no .bib (`BM\&FBOVESPA`, `100\%`). O caractere
-            # seguinte é literal; a barra não existe no texto anotado.
-            continue
-        if c.isspace():
-            if prev_space or not norm_chars:
-                continue
-            norm_chars.append(" ")
-            index_map.append(i)
-            prev_space = True
-            continue
-        prev_space = False
-        norm_chars.append(c.lower())
-        index_map.append(i)
-
-    norm_abstract = "".join(norm_chars).strip()
-    # index_map desalinha se houve strip à esquerda; recalcular offset.
-    lead = len("".join(norm_chars)) - len("".join(norm_chars).lstrip())
-    norm_excerpt = _normalize_for_match(excerpt)
-    if not norm_excerpt:
-        return None
-
-    pos = norm_abstract.find(norm_excerpt)
-    if pos < 0:
-        return None
-
-    start_n = pos + lead
-    end_n = start_n + len(norm_excerpt) - 1
-    if start_n >= len(index_map) or end_n >= len(index_map):
-        return None
-    return index_map[start_n], index_map[end_n] + 1
 
 
 def _build_critique_source(
@@ -319,8 +199,9 @@ def _parse_critique_response(raw: str) -> dict[str, str]:
         raw: Texto bruto retornado pelo LLM.
 
     Returns:
-        Dict {key: value} com todos os tags encontrados.
-        Sempre inclui 'divergence' e 'reason' (com defaults se ausentes).
+        Dict {key: value} com todos os tags encontrados. Sempre inclui 'reason'
+        (default "none"). 'divergence' só aparece se a resposta trouxer a nota:
+        a falta de nota não é nota 0,0 (seria uma aprovação que ninguém deu).
     """
     tags: dict[str, str] = {}
     key_counts: dict[str, int] = {}
@@ -380,9 +261,8 @@ def _parse_critique_response(raw: str) -> dict[str, str]:
             )
         tags["reason"] = normalized
 
-    # Garantir campos mínimos com defaults
-    if "divergence" not in tags:
-        tags["divergence"] = "0.0"
+    # Garantir campos mínimos com defaults. 'divergence' fica de fora de propósito:
+    # sem nota, o ITEM é inconclusivo (_score_or_none), não aprovado.
     if "reason" not in tags:
         tags["reason"] = "none"
 
@@ -392,6 +272,33 @@ def _parse_critique_response(raw: str) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 # Revisão assíncrona de um único ITEM
 # ---------------------------------------------------------------------------
+
+
+# Resultado de _critique_single_item quando o ITEM não pôde ser julgado: a chamada
+# ao crítico falhou ou a resposta não trouxe uma nota legível. É distinto de None
+# ("julgado e abaixo do limiar") e nunca conta como concordância.
+class _Inconclusive:
+    """Tipo do marcador CRITIQUE_INCONCLUSIVE (um só valor)."""
+
+    def __repr__(self) -> str:
+        return "CRITIQUE_INCONCLUSIVE"
+
+
+CRITIQUE_INCONCLUSIVE = _Inconclusive()
+
+
+def _score_or_none(tags: Optional[dict[str, str]]) -> Optional[float]:
+    """Nota de divergência, ou None quando não há julgamento legível.
+
+    None se a chamada falhou (tags None) ou se a resposta não trouxe uma nota
+    numérica. Ao contrário de _score_of, nunca transforma a falta de nota em 0,0.
+    """
+    if tags is None:
+        return None
+    try:
+        return float(tags["divergence"])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _score_of(tags: dict[str, str]) -> float:
@@ -477,7 +384,7 @@ async def _critique_single_item(
     semaphore: asyncio.Semaphore,
     suspicion_threshold: float,
     item_position: Optional[tuple[int, int]] = None,
-) -> Optional[dict[str, str]]:
+) -> Union[dict[str, str], None, _Inconclusive]:
     """Revisa um bloco ITEM e retorna tags de revisão ou None.
 
     Args:
@@ -490,16 +397,23 @@ async def _critique_single_item(
         item_position: (n, total) do ITEM dentro do seu bibref.
 
     Returns:
-        Dict de tags se suspicion_score >= threshold; None caso contrário.
+        Dict de tags se a nota >= threshold; None se julgado abaixo do limiar;
+        CRITIQUE_INCONCLUSIVE se a chamada falhou ou a nota não é legível.
     """
     async with semaphore:
         tags = await _critique_tags(
             item_block, bibref, ctx, llm_client, item_position=item_position
         )
-        if tags is None:
-            return None
+        score = _score_or_none(tags)
+        if score is None:
+            if tags is not None:
+                _log.warning(
+                    "ITEM @%s: the critique has no readable divergence score — inconclusive",
+                    bibref,
+                )
+            return CRITIQUE_INCONCLUSIVE
 
-        if _score_of(tags) >= suspicion_threshold:
+        if score >= suspicion_threshold:
             return tags
         return None
 
@@ -646,7 +560,7 @@ async def _process_critique_async(
     # 4. Inicializar LLM client com modelo e conexão de critique.
     #    A conexão de crítica (2ª API opcional) permite avaliar num provedor
     #    distinto do gerador; sem vars CRITIQUE_* de conexão, herda a global.
-    llm_client = LLMClient(model=model, **get_critique_connection())
+    llm_client = LLMClient(model=model or get_critique_model(), **get_critique_connection())
     runtime_banner(llm_client, format=format, concurrent=concurrent)
 
     # 5. Processar ITEMs de forma concorrente
@@ -687,22 +601,50 @@ async def _process_critique_async(
         progress.mark()
         return result
 
-    # gather preserva ordem: revision_results[i] corresponde a items_with_bibrefs[i]
-    revision_results: list[Optional[dict]] = await asyncio.gather(
-        *(_tracked(t) for t in tasks)
-    )
+    # gather preserva ordem: raw_results[i] corresponde a items_with_bibrefs[i]
+    raw_results = await asyncio.gather(*(_tracked(t) for t in tasks))
 
-    # 6. Contabilizar
+    # 6. Contabilizar. Um ITEM inconclusivo (crítico falhou ou sem nota legível)
+    #    não recebe marca no .synr, mas também não conta como concordância: fica
+    #    fora do denominador e é contado à parte.
+    inconclusive = [
+        items_with_bibrefs[i][0] for i, r in enumerate(raw_results) if r is CRITIQUE_INCONCLUSIVE
+    ]
+    revision_results: list[Optional[dict]] = [
+        None if r is CRITIQUE_INCONCLUSIVE else r for r in raw_results
+    ]
     items_flagged = sum(1 for r in revision_results if r is not None)
+    items_judged = total_items - len(inconclusive)
+
+    # Relatório (A8): uma linha por ITEM, com a posição dentro da referência.
+    task_ids = [f"{b}#{n}" for (b, _), (n, _t) in zip(items_with_bibrefs, positions)]
+    report = RunReport.start(resolved_project, "critique", task_ids,
+                             model=getattr(llm_client, "model", None))
+    critic = {"interpretation": f"critic:{getattr(llm_client, 'model', '?')}"}
+    for task, raw in zip(task_ids, raw_results):
+        if raw is CRITIQUE_INCONCLUSIVE:
+            report.record(task, interpretation="inconclusive", judged_by=critic,
+                          note="critique call failed or no readable score")
+        elif raw is None:
+            report.record(task, interpretation="accepted", judged_by=critic)
+        else:
+            report.record(task, interpretation="rejected", judged_by=critic,
+                          note="divergence at or above the threshold: suggestions in the .synr")
     _log.info(
-        "Critique finished: %d/%d ITEMs with score >= %.2f",
-        items_flagged, total_items, suspicion_threshold,
+        "Critique finished: %d/%d ITEMs with score >= %.2f; %d inconclusive",
+        items_flagged, total_items, suspicion_threshold, len(inconclusive),
     )
+    if inconclusive:
+        _log.warning(
+            "%d ITEM(s) were not judged (critique call failed or no readable score): %s",
+            len(inconclusive), ", ".join("@" + b for b in inconclusive),
+        )
 
     # 7. Construir .synr via create_synr
     import datetime
     timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    suspicion_rate = items_flagged / total_items if total_items > 0 else 0.0
+    suspicion_rate = items_flagged / items_judged if items_judged > 0 else 0.0
+    agreement: Optional[float] = (1.0 - suspicion_rate) if items_judged > 0 else None
     _, sensitivity_label = resolve_sensitivity(suspicion_threshold)
     header = {
         "phase": "review",
@@ -712,11 +654,13 @@ async def _process_critique_async(
         "sensitivity": sensitivity_label,
         "metrics.items_total": str(total_items),
         "metrics.items_to_review": str(items_flagged),
+        "metrics.items_inconclusive": str(len(inconclusive)),
         # Concordância (não "taxa de suspeição"): mede na direção em que o
         # pesquisador pensa — quer maximizar — e usa a mesma escala já adotada
         # para comparação com padrão ouro nos demais estudos do ecossistema.
         # Dispensa a nota explicativa que `suspicion_rate` exigia.
-        "metrics.agreement": f"{1.0 - suspicion_rate:.3f}",
+        # Sobre os ITEMs julgados: os inconclusivos não entram no denominador.
+        "metrics.agreement": f"{agreement:.3f}" if agreement is not None else "n/a",
     }
 
     synr_doc = create_synr(
@@ -736,19 +680,23 @@ async def _process_critique_async(
 
     elapsed = time.monotonic() - start_time
 
-    agreement = 1.0 - suspicion_rate
+    agreement_text = f"{agreement:.3f}" if agreement is not None else "n/a"
+    run_summary = report.finish()
     summary = (
         f"Critique finished in {elapsed:.1f}s\n"
         f"  Input:     {syn_path.name}\n"
         f"  Output:    {output_path}\n"
-        f"  ITEMs:     {total_items} total | {items_flagged} with review\n"
-        f"  Agreement: {agreement:.3f}\n"
+        f"  ITEMs:     {total_items} total | {items_flagged} with review"
+        f" | {len(inconclusive)} inconclusive\n"
+        f"  Agreement: {agreement_text} (over {items_judged} judged ITEMs)\n"
         f"  Model:     {llm_client.model}\n"
         f"  Threshold: {suspicion_threshold}\n"
+        + (f"  {summary_line(run_summary)}\n  {report.run_dir}\n" if report.enabled else "")
+        + f""
         f"  {llm_client.usage.summary_line()}"
     )
 
-    warning = _calibration_warning(agreement, total_items)
+    warning = _calibration_warning(agreement, items_judged) if agreement is not None else None
     if warning:
         summary += "\n\n" + warning
         _log.warning(warning.replace("\n", " "))

@@ -116,7 +116,8 @@ def _standalone_destination(output):
     snapshot = MagicMock()
     snapshot.changed.return_value = (False, [])
     destination = Destination(path=Path(output).resolve(), key=Path(output).name, in_project=False)
-    with patch.object(ontology_mode, "resolve_destination", return_value=destination),          patch.object(ontology_mode.InputSnapshot, "take", return_value=snapshot),          patch.object(ontology_mode, "validate_changes",
+    with patch.object(ontology_mode, "resolve_destination", return_value=destination),          patch.object(ontology_mode.InputSnapshot, "take", return_value=snapshot), \
+         patch.object(ontology_mode.InputSnapshot, "before_load", return_value={}),          patch.object(ontology_mode, "validate_changes",
                       side_effect=lambda ctx, d, o, build, changed, **kw: (build(changed), {})):
         yield
 

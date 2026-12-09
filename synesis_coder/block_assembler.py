@@ -394,6 +394,38 @@ def dedupe_item_blocks(text: str) -> tuple[str, int]:
     return result, removed
 
 
+# Ausência declarada (A2): linha de comentário que o modelo escreve no texto livre e
+# que o assembler escreve no caminho JSON. Comentário Synesis: compila em qualquer .syn.
+ABSENCE_TAG = "# $absence:"
+_ABSENCE_RE = re.compile(r"^\s*#\s*\$absence:\s*(.*?)\s*$", re.MULTILINE)
+
+
+def absence_line(data: object) -> str:
+    """Linha `# $absence: <motivo>` do envelope JSON, ou "" se não houver ausência.
+
+    Só há ausência quando `items` está vazio e o motivo não é vazio.
+    """
+    if not isinstance(data, dict) or _extract_item_list(data):
+        return ""
+    reason = " ".join(str(data.get("absence_reason") or "").split())
+    return f"{ABSENCE_TAG} {reason}" if reason else ""
+
+
+def absence_reason(text: str) -> Optional[str]:
+    """Motivo declarado de ausência num texto Synesis, ou None."""
+    for m in _ABSENCE_RE.finditer(text or ""):
+        if m.group(1):
+            return m.group(1)
+    return None
+
+
+def with_absence(text: str, reason: Optional[str]) -> str:
+    """Acrescenta a linha de ausência a um texto que não tem ITEM."""
+    if not reason or absence_reason(text):
+        return text
+    return (text.rstrip() + "\n\n" if text.strip() else "") + f"{ABSENCE_TAG} {reason}"
+
+
 def count_item_blocks(text: str) -> int:
     """Conta blocos ITEM completos (abertura + fechamento) num texto Synesis."""
     return len(_ITEM_BLOCK.findall(text))

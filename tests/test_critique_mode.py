@@ -310,8 +310,10 @@ class TestParseCritiqueResponse:
         assert tags["reason"] == "none"
 
     def test_defaults_when_no_output(self):
+        # Sem resposta não há nota: antes vinha divergence "0.0", que o critique
+        # contava como ITEM aprovado. Agora a nota fica ausente (inconclusivo).
         tags = _parse_critique_response("")
-        assert tags["divergence"] == "0.0"
+        assert "divergence" not in tags
         assert tags["reason"] == "none"
 
     def test_defaults_when_only_partial_output(self):

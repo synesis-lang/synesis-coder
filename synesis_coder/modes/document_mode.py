@@ -40,11 +40,17 @@ import logging
 import re
 import time
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import synesis
 
-from synesis_coder.block_assembler import assemble_items, assemble_source
+from synesis_coder import codebook
+from synesis_coder.block_assembler import (
+    absence_line,
+    absence_reason,
+    assemble_items,
+    assemble_source,
+)
 from synesis_coder.concept_index import (
     concepts_from_item_blocks,
     has_open_term_fields,
@@ -61,6 +67,7 @@ from synesis_coder.prompt_builder import (
     build_document_values_prompt,
     describe_field,
 )
+from synesis_coder.run_state import RunReport, summary_line
 from synesis_coder.runtime_info import runtime_banner, warn_schema_fallbacks
 from synesis_coder.schema_builder import build_item_schema, build_source_schema
 from synesis_coder.synr_io import safe_write_output
@@ -749,7 +756,7 @@ async def _generate_chunk_syn(
     é JSON válido (call_json_async retorna None).
     """
     if llm_client.supports_json_schema():
-        schema = build_item_schema(ctx)
+        schema = build_item_schema(ctx, allow_absence=True)
         messages = build_document_values_prompt(
             ctx, bibref, chunk, chunk_index, total_chunks
         )
@@ -757,7 +764,7 @@ async def _generate_chunk_syn(
             messages, schema, temperature=0.0, context=context
         )
         if data is not None:
-            return assemble_items(ctx, bibref, data)
+            return assemble_items(ctx, bibref, data) or absence_line(data)
 
     messages = build_document_prompt(ctx, bibref, chunk, chunk_index, total_chunks)
     return await llm_client.call_async(messages, temperature=0.0, context=context)
@@ -810,7 +817,7 @@ async def _process_chunk(
             json_fix = make_json_fix_async(
                 llm_client,
                 build_document_values_prompt(ctx, bibref, chunk, chunk_index, total_chunks),
-                build_item_schema(ctx),
+                build_item_schema(ctx, allow_absence=True),
                 lambda data: assemble_items(ctx, bibref, data),
                 context,
             )
@@ -818,6 +825,9 @@ async def _process_chunk(
             raw, ctx, llm_client, annotation_key=annotation_key,
             recorder=llm_client.recorder, context=context, scope="item",
             json_fix=json_fix,
+            generation_messages=build_document_prompt(
+                ctx, bibref, chunk, chunk_index, total_chunks
+            ),
         )
 
         # Extrair apenas blocos ITEM
@@ -831,6 +841,22 @@ async def _process_chunk(
             for b in re.split(r"\n\n(?=ITEM\s+@)", extracted)
             if b.strip().startswith("ITEM")
         ]
+
+        # Pedaço sem ITEM: ausência declarada é uma conclusão; vazio sem motivo é
+        # inconclusivo e conta como falha (antes, contava como pedaço válido).
+        if not item_blocks and success:
+            reason = absence_reason(raw)
+            if reason:
+                logger.debug(
+                    "Chunk %d/%d of @%s: nothing to annotate (%s)",
+                    chunk_index + 1, total_chunks, bibref, reason,
+                )
+            else:
+                success = False
+                logger.warning(
+                    "Chunk %d/%d of @%s: no ITEM and no reason — inconclusive",
+                    chunk_index + 1, total_chunks, bibref,
+                )
 
         if llm_client.recorder is not None:
             # Nº de correções = chamadas fix registradas para este chunk.
@@ -925,6 +951,20 @@ def process_document(
 
 
 
+def _rejected_text(bibref: str, total_chunks: int, rejected: dict) -> str:
+    """Conteúdo do arquivo .rejected: os ITEMs dos trechos que falharam, por trecho."""
+    lines = [
+        f"# synesis-coder document: chunks of @{bibref} that failed validation.",
+        "# These ITEMs are NOT in the project. Review them and copy into the .syn",
+        "# only what is right; this file is not read by the compiler.",
+    ]
+    for idx in sorted(rejected):
+        lines.append("")
+        lines.append(f"# --- chunk {idx + 1} of {total_chunks} ---")
+        lines.extend(rejected[idx])
+    return "\n".join(lines) + "\n"
+
+
 async def _process_chunks_versioned(
     bibref: str,
     chunks: List[str],
@@ -932,6 +972,8 @@ async def _process_chunks_versioned(
     llm_client: LLMClient,
     concurrent: int,
     progress: BatchProgress,
+    rejected: Optional[dict] = None,
+    report: Optional[Any] = None,
 ) -> Tuple[dict, int, int]:
     """Processa os trechos em LOTES que compartilham uma versão da lista de conceitos.
 
@@ -942,7 +984,9 @@ async def _process_chunks_versioned(
     `SYNESIS_CODER_CONCEPT_REFRESH=0` restaura o comportamento antigo (lote único).
 
     Returns:
-        (resultados por índice de trecho, total ok, total com falha)
+        (resultados por índice de trecho, total ok, total com falha). Os resultados
+        trazem só os trechos VÁLIDOS. Os blocos de um trecho que falhou vão para
+        `rejected` (índice -> blocos), quando o dict é passado, e nunca para o .syn.
     """
     total_chunks = len(chunks)
     semaphore = asyncio.Semaphore(concurrent)
@@ -966,12 +1010,20 @@ async def _process_chunks_versioned(
         validos: List[str] = []
         for coro in asyncio.as_completed(tasks):
             idx, item_blocks, success = await coro
-            results_by_index[idx] = item_blocks
+            if report is not None:
+                # Progresso (ponto 5): o pedaço entra no relatório assim que termina; a
+                # linha final, depois da consolidação, registra o arquivo.
+                report.record(f"{bibref}#chunk{idx + 1}", execution="completed" if success else "failed",
+                              structure="accepted" if success else "rejected", items=len(item_blocks),
+                              note="done; output written when the document ends")
             if success:
+                results_by_index[idx] = item_blocks
                 total_ok += 1
                 validos.extend(item_blocks)
             else:
                 total_fail += 1
+                if rejected is not None and item_blocks:
+                    rejected[idx] = item_blocks
             progress.mark(success=success)
         if use_concepts and validos and inicio + lote < total_chunks:
             novos = concepts_from_item_blocks(validos, ctx.get("item_fields", {}))
@@ -1025,11 +1077,18 @@ async def _process_document_async(
 
     # 3b. Pré-validar bibref (abort precoce — elimina E001 antes de gastar LLM)
     assert_bibref_known(ctx, bibref)
+    # Codebook interno: a anotação anterior deste documento não serve de exemplo a si mesma
+    codebook.exclude(ctx, [bibref])
 
     # 4. Inicializar LLM client (com recorder de debug se solicitado)
     recorder = DebugRecorder() if debug else None
     llm_client = client if client is not None else LLMClient(model=model, recorder=recorder)
     runtime_banner(llm_client, format=format, concurrent=concurrent)
+    report = RunReport.start(
+        project_path, "document",
+        [f"{bibref}#chunk{i + 1}" for i in range(total_chunks)],
+        model=getattr(llm_client, "model", None),
+    )
 
     if recorder is not None:
         recorder.record_session_header(
@@ -1060,11 +1119,14 @@ async def _process_document_async(
     #    depende da ordem em que as chamadas terminam.
     progress = BatchProgress(total_chunks, unit="chunk", usage=llm_client.usage)
     progress.start()
+    rejected_by_index: dict = {}
     results_by_index, total_ok, total_fail = await _process_chunks_versioned(
-        bibref, chunks, ctx, llm_client, concurrent, progress
+        bibref, chunks, ctx, llm_client, concurrent, progress, rejected=rejected_by_index,
+        report=report,
     )
 
-    # 7. Combinar ITEMs em ordem de chunk
+    # 7. Combinar ITEMs em ordem de chunk. Só os trechos válidos: antes, os ITEMs de
+    #    trechos que falharam na validação entravam no arquivo final.
     all_item_blocks: List[str] = []
     for i in range(total_chunks):
         all_item_blocks.extend(results_by_index.get(i, []))
@@ -1119,6 +1181,18 @@ async def _process_document_async(
     safe_write_output(output_path, final_output + "\n", overwrite=overwrite, backup=backup)
     logger.debug("Escrito: %s", output_path)
 
+    # 11b. Trechos que falharam: fora do .syn, num arquivo ao lado que o compilador não
+    #      lê (não termina em .syn), como o .rejected do modo ontology.
+    if rejected_by_index:
+        rejected_path = output_path.with_suffix(output_path.suffix + ".rejected")
+        rejected_path.write_text(
+            _rejected_text(bibref, total_chunks, rejected_by_index), encoding="utf-8"
+        )
+        logger.warning(
+            "%d chunk(s) failed validation; their ITEMs are NOT in the output. "
+            "For review: %s", len(rejected_by_index), rejected_path,
+        )
+
     elapsed = time.monotonic() - start_time
     items_count = len(final_item_blocks)
     status = "OK" if not has_errors else "WITH WARNINGS"
@@ -1149,6 +1223,25 @@ async def _process_document_async(
         items_count, len(all_item_blocks), elapsed,
     )
     logger.log(22, "%s", output_path)  # DEST
+
+    # Relatório (A8): uma linha por pedaço. Pedaço válido sem ITEM só é possível com
+    # ausência declarada (A2).
+    rejected_path = output_path.with_suffix(output_path.suffix + ".rejected")
+    for i in range(total_chunks):
+        task = f"{bibref}#chunk{i + 1}"
+        if i in results_by_index:
+            n = len(results_by_index[i])
+            report.record(task, structure="accepted", output=output_path, items=n,
+                          absence="declared by the model" if n == 0 else None)
+        elif i in rejected_by_index:
+            report.record(task, execution="failed", structure="rejected", output=rejected_path,
+                          items=len(rejected_by_index[i]), note="ITEMs kept out of the .syn")
+        else:
+            report.record(task, execution="failed", structure="rejected",
+                          note="no ITEM and no reason, or the model call failed")
+    run_summary = report.finish()
+    if report.enabled:
+        logger.log(21, "%s — %s", summary_line(run_summary), report.run_dir)
 
     if format == "verbose":
         return (

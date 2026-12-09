@@ -9,6 +9,327 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.16.0] — 2026-12-09
+
+Requer `synesis>=0.17.0` (leitura do projeto pelo compilador, `synesis.read_project`).
+
+### Changed — leitura do projeto igual à do compilador
+- Com `synesis` que exporta `read_project` (≥ 0.17.0), o carregamento do projeto usa a
+  leitura do próprio compilador: INCLUDE ausente vira erro (`C020`, `ProjectLoadError`)
+  em vez de ser pulado; ontologias homônimas em pastas diferentes deixam de se
+  sobrescrever; `TEMPLATE` comentado é ignorado; erros de template (ex.: E069) recusam
+  o projeto; `.bib` ilegível e `INCLUDE DATASET` ausente também recusam; o dataset vem do
+  compilador (linha `INCLUDE DATASET` comentada não é mais lida); `.bib` declarado e vazio
+  continua validando os bibrefs.
+- Novo código de erro `C020` (`ProjectLoadError`) para projeto que o compilador não
+  consegue ler.
+
+### Added — uso nativo por agentes (Estudo_Coder_Nativo_para_Agentes)
+
+- **Esquemas publicados** (`synesis_coder/schemas/`, JSON Schema 2020-12): `unit` (linhas de
+  `units.jsonl`), `summary` (`summary.json` e `status --json`), `error` e `json-output` (o `--json`).
+  `synesis-coder schema <nome>`, `api.get_schema(nome)`, `api.SCHEMA_NAMES`; testados contra as
+  saídas reais. `jsonschema` entra nas dependências de desenvolvimento.
+- **Erros estruturados** (`errors.py`): `CoderError` com código próprio `Cnnn` (distinto dos
+  diagnósticos E/W/I do compilador), mensagem, dica e código de saída; `classify(exc)` para
+  qualquer exceção. As 44 saídas da CLI passam por `_fail`: a mensagem no stderr e o código de
+  saída são os mesmos de antes, e o `--json` grava o objeto `error`. `InputsChanged` (C010),
+  `ManifestConflict` (C011) e o caminho fora do projeto (`ProjectPathError`, C075, ainda
+  `ValueError` com "E075" na mensagem) herdam de `CoderError` sem perder a classe original.
+- **Progresso**: `units.jsonl` documentado como fluxo (uma linha por tarefa, descarregada assim
+  que termina). A pasta do relatório é anunciada no início (`Run report: …`,
+  `run_state.CURRENT_RUN_DIR`); `status` informa `in_progress` e aceita `--run-dir`. Sem
+  protocolo de eventos.
+- **Teto de gasto** (`budget.py`): `--budget-tokens`/`--budget-cost` nos comandos em lote
+  (`SYNESIS_CODER_BUDGET_TOKENS`/`_BUDGET_COST`, preços em `SYNESIS_CODER_PRICE_IN`/`_OUT`).
+  Verificado antes de cada chamada ao modelo (`_call_sync_inner` e `call_json`): atingido, a
+  chamada não começa (`BudgetExceeded`, C040), as tarefas restantes ficam pendentes e o comando
+  sai com 3; o `summary.json` registra `budget`. Conta gerador, correções e crítico. Nomes
+  distintos de `--max-tokens`/`SYNESIS_CODER_MAX_TOKENS` (limite de saída por chamada).
+- **Fila de arquivos** (`queue_client.py`, `api.QueueClient`, `api.PendingRequest`): outro agente
+  responde no lugar do modelo, sem chave de API (protocolo `queue/1`: `requests/<id>.md`/`.json`,
+  `responses/<id>.txt`). Teste de contrato com uma execução completa do `abstract`.
+- **Servidor MCP** (`synesis-coder mcp`, extra opcional `[mcp]`): `project_info`, `prompt`,
+  `run_abstract`, `run_document`, `run_dataset`, `status`, `schema`. Toda execução exige
+  `budget_tokens` e pasta de saída fora do projeto; uma execução por vez; erros como objeto.
+  Testado com um cliente MCP real por stdio.
+
+### Changed — conformidade MCP declarada e testada (revisão contra a especificação)
+
+- Falha de ferramenta volta com `isError=true` (era um resultado normal com `error`): o texto é o
+  prefixo do SDK seguido do objeto de erro em JSON. Teto atingido não é falha: devolve o resumo com
+  `error` C040 informativo.
+- Compatibilidade publicada: protocolo `2025-11-25`, SDK `mcp>=1.27,<2` (extra `[mcp]`), stdio;
+  `2026-07-28` declarada como não suportada (`mcp_server.MCP_PROTOCOL_VERSIONS`).
+- `outputSchema` específicos (`project_info`, `prompt`, execuções); `status` e `schema` apontam
+  para os esquemas publicados. Anotações (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
+  `openWorldHint`) e `notifications/progress` nas execuções (tarefas registradas / esperadas).
+- CI instala `.[dev,mcp]`; no CI os testes MCP falham em vez de serem pulados.
+  `tests/test_mcp_protocol.py`: versão negociada, `isError`, esquemas, anotações, progresso.
+- Nome de esquema inválido passa a ser C003 (entrada inválida), não C001.
+- Portabilidade: os contratos de saída usavam `typing.TypedDict`, que o Pydantic recusa em Python
+  < 3.12; o servidor MCP não iniciava em 3.10/3.11, embora o pacote declare `>=3.10`. Agora vêm de
+  `typing_extensions` (no extra `[mcp]`). Verificado num Python 3.10.19 real com `mcp` 1.30.0: a
+  suíte completa passa (1.283, mais as 5 falhas conhecidas).
+
+### Fixed — revisão de 2026-12-09 do uso autônomo por agentes (8 achados)
+
+- **[P1] Escrita fora da pasta de saída.** A chave do `.bib` virava nome de arquivo: `../proj/x`
+  sobrescrevia arquivos do projeto, até com o bloco de falha. `safe_paths.py`: `safe_stem` troca só
+  caracteres perigosos (chaves comuns ficam iguais) e `file_in` confere o destino resolvido (C003).
+  Vale para `abstract` e `dataset`; a retomada acha a chave sanitizada pelo SOURCE.
+- **[P1] Cancelar uma execução MCP tirava o teto.** A thread do modo continuava, mas o ambiente e
+  a trava eram liberados. Agora só são liberados quando a thread termina (`asyncio.shield` +
+  callback de conclusão).
+- **[P1] O `.env` de um projeto contaminava o seguinte** (modelo, chave, idioma). O servidor MCP
+  parte sempre do ambiente de início e volta a ele; consultas passam pela mesma trava das
+  execuções. Na API, `api.project_env(projeto)` aplica o `.env` e restaura ao sair.
+- **[P2] Nova tentativa sem conferir o teto.** A verificação entrou em cada tentativa (dentro da
+  função repetida pela tenacity), nos dois backends.
+- **[P2] MCP sem retomada.** `run_abstract(resume=true)` continua as referências restantes.
+- **[P2] `status` perdia `usage`, `budget` e `finished`.** Esses campos vêm do `summary.json`.
+- **[P2] Progresso só no fim do lote.** `abstract` registra cada referência e `document` cada
+  pedaço assim que terminam; a linha final registra o arquivo gravado.
+- **[P2] Fila com pedido respondido ainda pendente.** Responder tira o id de `pending`.
+- Testes: `tests/test_review_2026_12_09.py` (um por achado, mais a captura do ambiente base).
+- **2ª revisão (3 achados):** (P1) a sanitização não era injetiva: `a:b` e `a_b` davam o mesmo
+  arquivo e a falha de um apagava a anotação do outro. Chave alterada pela sanitização ganha
+  `~<sha1[:8]>`; chaves seguras não mudam; e nenhuma gravação sobrescreve arquivo cujo SOURCE é
+  de outra chave (`owned_by_other`; no relatório, falha "belongs to another reference").
+  (P2) A retomada recodificava ausências declaradas: `is_complete_output` aceita `# $absence:`
+  com motivo. (P2) A fila podia lançar pendência sem pedido: JSON respondido (mesmo inválido)
+  libera o texto livre da tarefa, e a pendência de texto aponta para o pedido JSON existente.
+  (P2, 3ª revisão) Referência recusada pela proteção de dono contava como OK no resumo textual
+  ("1 OK · 0 failures") enquanto o relatório dizia falha: agora conta como falha nos dois.
+
+### Fixed — servidor MCP travava no Windows ao importar a API dentro de uma ferramenta
+
+- Carregar a extensão C do numpy (via o compilador) enquanto o transporte stdio lia o stdin em
+  outro thread travava o processo para sempre. O servidor importa os módulos pesados antes de
+  começar a ler o stdin.
+
+### Added — codebook interno nos prompts de extração (ligado por padrão)
+
+- A cada carregamento do projeto, o coder monta na memória, a partir dos `.syn` já gravados,
+  o equivalente ao codebook do pesquisador e o envia na extração (`abstract`, `dataset`,
+  `document`, `item` e a reextração do `refine`):
+  - **fichas de conceito**: para os conceitos mais usados (nós de CHAIN e valores de CODE),
+    usos, fontes e um trecho em que o conceito foi aplicado. Sem as cadeias: com elas, o
+    modelo copiava o padrão `X -> INFLUENCES -> conceito_central` e introduzia o conceito em
+    trechos que não o sustentavam;
+  - **exemplos por valor**: para cada relação de CHAIN e cada valor de ENUMERATED/ORDERED de
+    ITEM, o mesmo número de exemplos (2), de referências distintas, sem frequência. Valor que
+    acompanha a cadeia (BUNDLE) vem com a cadeia da mesma posição; ORDERED mostra o número.
+- Sem estado e determinístico: nenhum arquivo, nenhum modelo; arquivos em ordem alfabética e
+  escolha por hash md5 estável. Correções do pesquisador nas anotações entram na próxima
+  execução; entre lotes do mesmo comando, as anotações recém-gravadas também.
+- Genérico pelo tipo dos campos (QUOTATION, CHAIN, CODE, ENUMERATED, ORDERED); nenhum nome de
+  campo fixo. Projeto sem anotações: nenhuma ficha.
+- A referência em codificação nunca aparece nas fichas: cada modo informa as referências do lote
+  (`codebook.exclude`; `abstract`, `dataset`, `document`, `item`), e os ITEMs delas ficam fora dos
+  exemplos e das contagens. Sem isso, ao recodificar uma fonte já anotada (campanha da Skill,
+  `--overwrite`), o modelo receberia como exemplo o trecho e o conceito da anotação anterior dela.
+  A lista de nomes continua como antes (inclui os conceitos da fonte).
+- O crítico (`critique`, `refine`, `--verify`) não recebe as fichas; o prompt do escopo SOURCE
+  também não.
+- `SYNESIS_CODER_CODEBOOK`: `0`/`off` desliga; um número define o máximo de fichas de conceito
+  (padrão 200). Desligado, o prompt é idêntico ao anterior (verificado caractere por caractere).
+- Medição (bateria de 2026-12-08/09, Qwen 4 35B-A3B, Social Acceptance 2.0, 20 referências):
+  conceitos novos por referência 1,82 → 0,85, reuso 78% → 88%, relação igual à do Sonnet
+  0,84 → 0,88; divergência do crítico 0,28 → 0,27 (sem diferença significativa). Custo de
+  montagem: 1,3 s no face85 (14 mil ITEMs), uma vez por carregamento.
+  Estudo: synesis-planning/synesis-coder/Estudo_Ficha_por_Conceito.md (Rev. 3).
+
+### Added — `abstract --verify`: verificação por campanha (frente C, experimental)
+
+- Nova opção `--verify` no `abstract`, com `--verify-threshold` (padrão 0,20) e
+  `--verify-rounds` (0–5, padrão 2). Depois que um registro é aceito, uma triagem
+  determinística por tipo de campo marca os ITEMs suspeitos: QUOTATION que não se ancora
+  no texto-fonte e conceito novo fora do índice do projeto. A coerência entre memo e cadeia
+  ficou fora da triagem: comparar palavras supõe um estilo de memo que nenhum template
+  garante e marcava 32–38% dos ITEMs do Sonnet por paráfrase; o crítico julga o sentido.
+  Só os suspeitos vão ao crítico (`SYNESIS_CODER_CRITIQUE_MODEL`); os que passam do
+  limiar são refeitos pelo laço do `refine`, até `--verify-rounds` vezes.
+- O relatório de execução (`units.jsonl`) registra, por fonte, quem julgou
+  (`judged_by.interpretation = critic:<modelo>`), a interpretação (`accepted` ou
+  `inconclusive`) e a nota `verify: N suspect(s) of M, R repaired, I inconclusive`. O
+  resumo final ganha a linha `Verify: …`.
+- Triagem por rótulo de campo TEXT: o valor curto (até 8 palavras) de um campo TEXT que
+  não aparece no trecho citado vira suspeita. A regra só vale para os campos TEXT que o
+  próprio projeto usa como rótulo do trecho, medido nas anotações existentes (ao menos 20
+  ITEMs e 60% com o rótulo no trecho); a comparação tolera flexão e acento e ignora as
+  palavras genéricas do campo, aprendidas dos rótulos (ex.: "teoria"). Medido: o
+  `theories_mobilized` do face85 se qualifica (71%) e marcaria 1,2% dos ITEMs existentes;
+  o `condition` do Social Acceptance 2.0 não (33%). Sem esse filtro, a regra mandaria 93%
+  dos ITEMs do SA 2.0 ao crítico.
+- Tokens do crítico: o resumo ganha a linha `critic tokens: …` (o crítico é outro cliente;
+  o total de `Tokens` conta só a extração e os reparos), o `summary.json` do relatório
+  ganha `usage.generator` e `usage.critic`, e o cabeçalho `--format verbose` e o relatório
+  de depuração também mostram os dois. Crítico igual ao gerador não é contado duas vezes.
+- ITEM suspeito mantido com nota no limiar ou acima (o crítico diverge e nenhuma candidata
+  melhorou) passa a ser `interpretation: rejected`, na fila de leitura (`pending`), sem
+  mudar o código de saída; antes saía como `accepted`. A linha `Verify:` mostra
+  `kept (N above threshold)` e a nota da tarefa lista todas as suspeitas de cada ITEM.
+- Sem `--verify` nada muda: nenhuma chamada extra e o mesmo arquivo de saída.
+- API: `process_abstract(..., verify=True, verify_threshold=, verify_rounds=, critic=)`;
+  `critic` aceita um cliente injetado.
+
+### Fixed — `SYNESIS_CODER_CRITIQUE_MODEL` era ignorada
+
+- A variável estava documentada, mas `critique` e `refine` usavam o modelo de extração
+  quando `--model` não era passado. Agora os dois (e o `--verify`) leem
+  `get_critique_model()`, que cai no modelo de extração se a variável não existir.
+
+### Fixed — crítica que falha não conta como aprovação (A1)
+
+- `critique`: uma chamada ao crítico que falha, ou uma resposta sem nota de divergência
+  legível (ausente ou não numérica, como "high"), passava como ITEM aprovado (nota 0,0)
+  e entrava na concordância. Agora o ITEM fica **inconclusivo**: não recebe marca no
+  `.synr`, é listado no log e contado em `metrics.items_inconclusive`, e a concordância
+  (`metrics.agreement`) passa a ser calculada só sobre os ITEMs julgados (`n/a` se nenhum
+  foi julgado). O resumo mostra `N inconclusive` e `over N judged ITEMs`.
+- `refine`: com o crítico falhando na nota inicial, o ITEM era tratado como "sem suspeita"
+  e saía do laço como se estivesse bom. Agora fica como está e inconclusivo; se o crítico
+  falha num candidato, fica a última versão julgada, também inconclusiva. Novas métricas
+  `metrics.refine.items_inconclusive`; as médias usam só os ITEMs com nota inicial legível.
+- O parser da crítica não preenche mais `divergence: 0.0` quando a resposta não traz nota.
+
+### Fixed — ausência com motivo (A2)
+
+- O esquema JSON exigia ao menos um ITEM (`minItems: 1`), o que obrigava o modelo a inventar
+  uma anotação quando a fonte não tinha nada a anotar. Em `item`, `abstract`, `dataset` e
+  `document`, o esquema passa a admitir `items` vazio com o motivo em `absence_reason`
+  (campo obrigatório, compatível com o modo `strict` do caminho OpenAI). No texto livre, o
+  modelo escreve a linha `# $absence: <motivo>`. O `refine` não muda: ali uma lista vazia
+  apagaria o ITEM.
+- A instrução vai só nas mensagens de usuário desses modos; o prompt de sistema, compartilhado
+  com o `refine`, e o prefixo de cache não mudam.
+- `abstract` e `dataset`: ausência com motivo conclui o registro (grava o SOURCE e a linha
+  `# $absence:`); zero ITEM sem motivo continua sendo falha.
+- `document`: pedaço com ausência declarada é uma conclusão; pedaço vazio sem motivo passa a
+  contar como falha (antes contava como válido).
+- `item`: a saída vazia deixa de ser devolvida como válida. Ausência com motivo: stdout vazio,
+  `No annotation: <motivo>` no stderr, código 0. Vazio sem motivo: stdout vazio, erro
+  inconclusivo no stderr, código 1. O stdout nunca recebe o motivo, porque a extensão do
+  VS Code troca a seleção do editor pelo stdout.
+
+### Fixed — `document` não grava pedaços que falharam (A4)
+
+- Os ITEMs de um pedaço que falhou na validação (inclusive os extraídos da resposta bruta)
+  entravam no `.syn` final. Agora o arquivo recebe só os pedaços válidos; os outros vão
+  para `<saída>.syn.rejected`, com o número de cada pedaço, para revisão. O compilador não
+  lê esse arquivo (não termina em `.syn`), como o `.rejected` do modo `ontology`. Um aviso
+  diz quantos pedaços falharam e onde estão.
+
+### Fixed — a correção em texto livre vê o texto-fonte (A5)
+
+- A correção pelo caminho JSON já reenviava o pedido original (com a fonte); a correção em
+  texto livre recebia só o system, o bloco rejeitado e os erros, e o modelo corrigia sem ver
+  o texto que anotava. `LLMClient.fix`/`fix_async` e `_build_fix_messages` aceitam
+  `generation_messages`: as mensagens da geração em texto livre são reenviadas (o system
+  continua byte a byte o mesmo, então o cache vale) e o pedido de correção vai ao fim da
+  última mensagem do usuário.
+- `validate_and_fix(_async)` e `validate_ontology_entry(_async)` recebem e repassam
+  `generation_messages`; `item`, `abstract`, `dataset`, `document`, `ontology`, `phase`
+  (descritiva) e `taxonomy` (pais novos) passam as suas.
+- O parâmetro é opcional e só é enviado quando há mensagens: clientes injetados que não o
+  conhecem continuam funcionando. A `synesis-skill` 0.4.1 já o aceita; versões anteriores
+  da Skill quebrariam na primeira correção por handoff.
+- O nome não é `context`: nos métodos assíncronos, `context` já identifica a tarefa para o
+  `DebugRecorder`.
+
+### Changed — texto-fonte num só módulo (A6)
+
+- Novo `synesis_coder.evidence`, com as funções públicas `quotation_fields`, `item_quotation`,
+  `extract_abstract_from_bib`, `normalize_for_match` e `locate_excerpt`. Antes eram
+  privadas do `critique_mode`, e o `anchor` as importava de lá. Crítica, refine e anchor
+  usam agora o mesmo módulo; os nomes antigos continuam importáveis do `critique_mode`
+  (são os mesmos objetos), sem mudança de comportamento.
+
+### Fixed — instantâneo das entradas (A7, REQ-FAS-24)
+
+- `phase`, `ontology` e `consolidate` conferem, antes de gravar, se alguma entrada mudou
+  durante a execução. Havia dois buracos: (a) o projeto era carregado antes do instantâneo,
+  então um arquivo alterado entre a carga e o instantâneo passava sem ser visto; (b) só os
+  caminhos já conhecidos eram reconferidos, então um `.syn` novo selecionado por um
+  INCLUDE de pasta ou padrão também passava. Agora `InputSnapshot.before_load` toma os
+  hashes antes de `load_project`, `take(..., before=...)` os usa, e `changed()` expande os
+  INCLUDE de novo: arquivo novo ou removido conta como mudança, e a gravação é recusada
+  (conflito). O hash do destino continua sendo o do momento do instantâneo, porque a
+  recuperação do manifesto pode ter concluído antes uma gravação legítima.
+
+### Added — relatório por tarefa e comando `status` (A8)
+
+- `abstract`, `dataset`, `document`, `critique` e `refine` gravam
+  `<projeto>.runs/<execução>/units.jsonl`: um cabeçalho com as tarefas esperadas e uma
+  linha por tarefa (registro, pedaço ou ITEM), com o estado por dimensão (`structure`,
+  `anchoring`, `interpretation`, `coverage`: `accepted`, `rejected`, `inconclusive`,
+  `not_evaluated`, `not_applicable`), quem julgou, a ausência declarada, a fila
+  (`pending`/`none`) e onde a saída foi gravada. Ao fim, `summary.json` e uma linha no
+  resumo do terminal.
+- O relatório só registra: o `.syn` continua sendo o resultado e a retomada continua a de
+  cada modo. A pasta só tem `.jsonl` e `.json`, que o compilador não lê (um INCLUDE de
+  pasta que a cubra compila igual). Pode ser versionada ou ignorada pelo projeto.
+- Novo comando `synesis-coder status <projeto.synp> [--run ID] [--json]`: lê o relatório
+  sem chamar o modelo; mostra tarefas esperadas e registradas, pendências, tarefas sem
+  linha (não avaliadas, nunca aceitas) e saídas registradas que não existem mais. A
+  última linha incompleta (execução interrompida) é ignorada e avisada.
+- `SYNESIS_CODER_REPORT=0` desliga o relatório (a suíte de testes o desliga).
+- As fases (`phase`, `ontology`, `consolidate`) continuam com o manifesto próprio.
+
+### Changed — códigos de saída (A9) — **mudança visível**
+
+| código | significado |
+|---|---|
+| 0 | concluído |
+| 1 | erro |
+| 2 | uso incorreto do comando (click) |
+| 3 | concluído com pendências: num comando em lote (`abstract`, `dataset`, `document`, `critique`, `refine`), alguma tarefa falhou, ficou inconclusiva ou ficou sem registro; no `anchor --strict`, citação não verificada |
+| 4 | conflito: uma entrada do projeto mudou durante a execução e nada foi gravado (`phase`, `ontology`, `consolidate`) |
+
+- **Antes:** o conflito de `phase` e `consolidate` saía com 2, o mesmo código do erro de uso;
+  o conflito de entrada do `ontology` e o do instantâneo de `phase`/`consolidate` saíam
+  com 1; `anchor --strict` saía com 1 para "não verificado"; um lote com registros falhos
+  saía com 0. Scripts que testem esses códigos precisam ser ajustados.
+- Sugestões de revisão do `critique` (divergência acima do limiar) não contam como
+  pendência para o código de saída: são o resultado esperado do comando, e
+  `critique && incorporate` continua funcionando.
+- O `item` continua com 0 e 1 (a extensão do VS Code trata qualquer outro como erro).
+- Nova exceção `InputsChanged` (subclasse de `RuntimeError`) para o conflito de entrada.
+- Documentação do coder (PT e EN) atualizada.
+
+### Fixed — achados do teste real com o face85 (2026-12-08)
+
+- `load_project` descartava em silêncio o TEMPLATE e os INCLUDE fora da pasta do projeto,
+  que o compilador recusa (E075). Como o coder lê os arquivos por conta própria e
+  `synesis.load()` não vê os caminhos, a carga seguia sem bibliografia nem anotações, e a
+  extração rodaria sem a lista de conceitos e sem conferir as chaves. Agora a carga falha
+  com o E075, listando os caminhos. `INCLUDE SHARED ONTOLOGY` continua podendo apontar
+  para fora; pasta ou curinga vazio continua tolerado (projeto novo).
+- `synesis_coder.api` ganha `load_project_env(projeto)`: carrega o `.env` da pasta do
+  projeto (ou de uma pasta acima) e o arquivo de padrões `SYNESIS_CODER_ENV_FILE`, com a
+  mesma precedência da CLI (o ambiente vence). Antes, só a CLI carregava o `.env`, ao ser
+  importada; quem usava a API rodava sem o modelo, o idioma e a conexão do projeto.
+
+### Added — contrato para agentes (A10)
+
+- Novo `synesis_coder.api` (`API_VERSION = "1"`): o que ferramentas externas (a
+  `synesis-skill`, orquestradores, scripts) devem importar, em vez de módulos internos.
+  Reúne os modos (`process_abstract`, `process_dataset`, `process_document`,
+  `process_ontology`, `process_item`, e `MODES`), a correção e a leitura de respostas
+  (`build_fix_messages`, `parse_json_response`), o texto-fonte (`read_document`,
+  `clean_document`, `extract_abstract_from_bib`, `locate_excerpt`, `quotation_fields`,
+  `item_quotation`), o relatório (`run_status`, `read_run`, `list_runs`) e `TokenUsage`,
+  `altered_guideline_lines`, `InputsChanged`, `NoAnnotation`, `LLMClient`.
+  `InjectedClient` descreve o cliente de modelo injetável (`client=`), inclusive a regra
+  de aceitar argumentos nomeados novos nos métodos de correção.
+- `abstract`, `dataset`, `document`, `critique` e `refine` ganham `--json <arquivo>`
+  (resumo da execução: contagens, pendências, tarefas incompletas, pasta do relatório) e
+  `--report-dir <pasta>` (onde gravar o relatório; `SYNESIS_CODER_REPORT_DIR` faz o mesmo).
+- Teste de contrato: todos os modos aceitam `client=`; um cliente de agente roda o `item`
+  só pela API; e, quando a `synesis-skill` está na máquina, o cliente de handoff dela roda
+  o `item` de ponta a ponta (pedidos, respostas, correção com o texto-fonte).
+
 ## [0.15.1] — 2026-11-23
 
 ### Alterado — piso do compilador

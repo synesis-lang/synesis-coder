@@ -31,6 +31,7 @@ from synesis_coder.concept_index import _as_list, concept_occurrences, item_fiel
 from synesis_coder.llm_client import LLMClient
 from synesis_coder.ontology_publish import (
     DestinationError,
+    InputsChanged,
     InputSnapshot,
     resolve_destination,
     validate_changes,
@@ -347,6 +348,7 @@ async def _process_one_code(
         ontology_key = f"ontology_{code}.syno"
         final_syno, success = await validate_ontology_entry_async(
             candidate, ctx, llm_client, ontology_key=ontology_key,
+            generation_messages=build_ontology_prompt(ctx, code, semantic_ctx),
         )
 
         if success:
@@ -453,6 +455,7 @@ async def _process_ontology_async(
     # `--update` agora completa — ou escrito sob regras anteriores (ex.: ORDERED
     # com rótulo, hoje E088) abortaria a carga. Anotações .syn desatualizadas
     # também não impedem a geração: o modo lê delas os códigos e o contexto.
+    before = InputSnapshot.before_load(project_path)
     ctx = load_project(
         project_path,
         load_annotations=True,
@@ -482,7 +485,7 @@ async def _process_ontology_async(
         destination = resolve_destination(project_path, output_path)
     except DestinationError as exc:
         raise ValueError(str(exc)) from exc
-    snapshot = InputSnapshot.take(project_path, destination)
+    snapshot = InputSnapshot.take(project_path, destination, before=before)
     # newline="": os fins de linha do original chegam intactos à mesclagem, que
     # os preserva (CRLF continua CRLF); read_text os normalizaria para LF.
     original = ""
@@ -586,7 +589,7 @@ async def _process_ontology_async(
     combined, set_rejected = validate_changes(ctx, destination, original, build, changed_keys)
     dest_changed, others_changed = snapshot.changed()
     if dest_changed:
-        raise RuntimeError(
+        raise InputsChanged(
             f"{destination.path} was changed during the run; nothing was written. "
             "Run again on the current version."
         )
@@ -594,7 +597,7 @@ async def _process_ontology_async(
         # R3 (avaliação de 2026-11-17): a geração e a validação usaram o
         # contexto lido no início; com outra entrada mudada, nada é gravado.
         names = ", ".join(sorted(p.name for p in others_changed))
-        raise RuntimeError(
+        raise InputsChanged(
             f"Project inputs changed during the run ({names}); nothing was written. "
             "The entries were generated and validated against the previous version. Run again."
         )

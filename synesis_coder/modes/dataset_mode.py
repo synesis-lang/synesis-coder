@@ -28,13 +28,24 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from synesis_coder.block_assembler import count_item_blocks, dedupe_item_blocks, foreign_bibrefs
+from synesis_coder import codebook
+from synesis_coder.block_assembler import (
+    absence_reason,
+    count_item_blocks,
+    dedupe_item_blocks,
+    foreign_bibrefs,
+    with_absence,
+)
 from synesis_coder.concept_index import has_open_term_fields
+from synesis_coder.errors import CoderError
 from synesis_coder.llm_client import LLMClient
 from synesis_coder.modes.abstract_mode import _generate_abstract_syn, abstract_json_fix
 from synesis_coder.progress import BatchProgress
 from synesis_coder.project_loader import load_project
+from synesis_coder.prompt_builder import build_abstract_prompt
+from synesis_coder.run_state import RunReport, summary_line
 from synesis_coder.runtime_info import campaign_summary, runtime_banner
+from synesis_coder.safe_paths import file_in, owned_by_other, per_key_path
 from synesis_coder.validator import validate_and_fix_async
 
 logger = logging.getLogger(__name__)
@@ -253,6 +264,13 @@ async def _process_dataset_async(
         llm_client = client
     else:
         llm_client = LLMClient(model=model) if model else LLMClient()
+    report = RunReport.start(project_path, "dataset", [e["bibref"] for e in entries],
+                             model=getattr(llm_client, "model", None))
+
+    def _target(bibref: str) -> Path:
+        return per_key_path(output_dir, bibref) if per_record else file_in(output_dir, "dataset.syn")
+    # Codebook interno: os registros desta execução não servem de exemplo a si mesmos
+    codebook.exclude(ctx, [e["bibref"] for e in entries])
     semaphore = asyncio.Semaphore(concurrent)
     external = _external_origin_fields(ctx)
 
@@ -273,6 +291,8 @@ async def _process_dataset_async(
                 logger.error("LLM call failed for %s: %s", bibref, exc)
                 _write_syn(output_dir, bibref, f"# ERROR: LLM failed for @{bibref}\n# {exc}\n", per_record)
                 logger.info("[%d/%d] %s — ERROR: %s", index + 1, len(entries), bibref, exc)
+                report.record(bibref, execution="failed", output=_target(bibref),
+                              note=f"model call failed: {exc}")
                 return bibref, False
             # Rede de segurança §11.3: remove campos ON DATASET/BIBLIOGRAPHY que o
             # caminho texto-livre possa ter alucinado (o caminho JSON já exclui).
@@ -280,6 +300,7 @@ async def _process_dataset_async(
             final, ok = await validate_and_fix_async(
                 raw, ctx, llm_client, annotation_key=f"{bibref}.syn",
                 json_fix=abstract_json_fix(ctx, bibref, text, llm_client, context),
+                generation_messages=build_abstract_prompt(ctx, bibref, text),
             )
             # Re-strip: o loop de correção do validador pode reintroduzir um campo
             # externo alucinado. A rede de segurança roda por último, antes da
@@ -314,14 +335,24 @@ async def _process_dataset_async(
             # Cobertura: a validação garante SINTAXE, não que algo foi anotado.
             # Um .syn só com SOURCE é válido e seria reportado OK.
             n_items = count_item_blocks(final)
-            if ok and n_items == 0:
+            declared = absence_reason(raw) if n_items == 0 else None
+            if ok and n_items == 0 and declared:
+                final = with_absence(final, declared)
+                logger.info("%s: nothing to annotate (%s)", bibref, declared)
+            elif ok and n_items == 0:
                 ok = False
                 logger.error(
-                    "%s: no ITEM block generated — the record produced "
-                    "no annotation at all (the .syn has only SOURCE).", bibref,
+                    "%s: no ITEM block generated and no reason given — the record "
+                    "produced no annotation at all (the .syn has only SOURCE).", bibref,
                 )
 
             _write_syn(output_dir, bibref, final, per_record)
+            if ok:
+                report.record(bibref, structure="accepted", output=_target(bibref), items=n_items,
+                              absence=absence_reason(final) if n_items == 0 else None)
+            else:
+                report.record(bibref, execution="failed", structure="rejected",
+                              output=_target(bibref), items=n_items)
             # `index` é a posição na lista, não o quanto já terminou: com
             # concorrência as tarefas concluem fora de ordem. BatchProgress
             # conta conclusões, que é o que o pesquisador acompanha.
@@ -348,13 +379,17 @@ async def _process_dataset_async(
         unit="records",
     )
     # Sumário é o valor de RETORNO do modo; a CLI o imprime. Logar duplicaria.
+    run_summary = report.finish()
+    if report.enabled:
+        summary += "\n" + summary_line(run_summary) + f"\n  {report.run_dir}"
     return summary
 
 
 def _write_syn(output_dir: Path, bibref: str, content: str, per_record: bool) -> None:
     """Grava o .syn de um registro (um arquivo por registro quando per_record)."""
-    safe = bibref.lstrip("@").strip().replace("/", "_")
-    target = output_dir / (f"{safe}.syn" if per_record else "dataset.syn")
+    target = per_key_path(output_dir, bibref) if per_record else file_in(output_dir, "dataset.syn")
+    if per_record and owned_by_other(target, bibref) is not None:
+        raise CoderError(f"{target.name} already holds another record; not overwritten", code="C003")
     mode = "w" if per_record else "a"
     with open(target, mode, encoding="utf-8") as fh:
         fh.write(content.rstrip() + "\n")

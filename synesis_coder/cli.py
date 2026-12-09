@@ -128,6 +128,140 @@ def _validate_phase_env(phase_name: str) -> str:
 # Helpers de cor (só aplica se stdout for TTY)
 # ---------------------------------------------------------------------------
 
+# Códigos de saída (0.16.0). 2 continua sendo o erro de uso do click.
+EXIT_PENDING = 3   # comando em lote concluído com tarefas incompletas (falha, inconclusivo, sem linha)
+EXIT_CONFLICT = 4  # uma entrada mudou durante a execução; nada foi gravado
+
+
+
+# ── Erros estruturados (ponto 3): mesma mensagem no stderr, mesmo código de saída, e o
+# objeto de erro (esquema `error`) guardado para o --json dos comandos em lote.
+_LAST_ERROR: dict = {}
+
+
+def _fail(exc: BaseException, *, unexpected: bool = False, label: str = "") -> None:
+    """Encerra o comando por causa de `exc`: texto de sempre no stderr + erro estruturado."""
+    from synesis_coder.errors import classify
+
+    err = classify(exc, unexpected=unexpected)
+    _LAST_ERROR.clear()
+    _LAST_ERROR.update(err)
+    prefix = label or ("Unexpected error" if unexpected else ("Conflict" if err["exit_code"] == EXIT_CONFLICT else "Error"))
+    click.echo(f"{prefix}: {exc}", err=True)
+    sys.exit(err["exit_code"])
+
+
+def _fail_code(code: str, message: str) -> None:
+    """Encerra o comando com um erro do coder sem exceção de origem."""
+    from synesis_coder.errors import make
+
+    err = make(code, message)
+    _LAST_ERROR.clear()
+    _LAST_ERROR.update(err)
+    click.echo(f"Error: {message}", err=True)
+    sys.exit(err["exit_code"])
+
+
+def _batch_exit(func):
+    """Comandos em lote: depois de concluídos, sai com 3 se alguma tarefa ficou incompleta.
+
+    Lê o resumo que o relatório deixa em `run_state.LAST_SUMMARY` (existe mesmo com o
+    relatório desligado). Tarefas incompletas: execução falhou, alguma dimensão
+    inconclusiva, ou tarefa esperada sem linha. Sugestões de revisão do critique não
+    contam: são o resultado esperado do comando.
+    """
+    import functools
+    import json as _json
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        from synesis_coder import run_state
+
+        # Saída para agentes (A10): --json grava o resumo da execução num arquivo;
+        # --report-dir escolhe onde fica o relatório (ex.: dentro do registro da Skill).
+        json_path = kwargs.pop("json_summary", None)
+        report_dir = kwargs.pop("report_dir", None)
+        from synesis_coder import budget as _budget
+
+        caps = {_budget.ENV_TOKENS: kwargs.pop("budget_tokens", None), _budget.ENV_COST: kwargs.pop("budget_cost", None)}
+        caps_prev = {k: os.environ.get(k) for k in caps}
+        for k, v in caps.items():
+            if v is not None:
+                os.environ[k] = str(v)
+        previous = os.environ.get(run_state.REPORT_DIR_ENV)
+        if report_dir is not None:
+            os.environ[run_state.REPORT_DIR_ENV] = str(Path(report_dir).resolve())
+        run_state.LAST_SUMMARY = None
+        _LAST_ERROR.clear()
+
+        def _write_json(summary, error=None):
+            if json_path is None:
+                return
+            payload = dict(summary or {"tasks_expected": 0, "tasks_recorded": 0})
+            if error:
+                payload["error"] = dict(error)
+            Path(json_path).write_text(_json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                                       encoding="utf-8")
+
+        try:
+            result = func(*args, **kwargs)
+        except SystemExit as exc:
+            # o comando encerrou com erro (_fail): o --json leva o erro estruturado
+            if exc.code not in (0, None):
+                _write_json(run_state.LAST_SUMMARY,
+                            dict(_LAST_ERROR) or {"code": "C001", "message": f"exit {exc.code}",
+                                                  "hint": None, "exit_code": exc.code})
+            raise
+        finally:
+            if report_dir is not None:
+                if previous is None:
+                    os.environ.pop(run_state.REPORT_DIR_ENV, None)
+                else:
+                    os.environ[run_state.REPORT_DIR_ENV] = previous
+            for k, v in caps.items():
+                if v is not None:
+                    if caps_prev[k] is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = caps_prev[k]
+        summary = run_state.LAST_SUMMARY
+        budget_state = (summary or {}).get("budget") or {}
+        if budget_state.get("exceeded"):
+            from synesis_coder.errors import make
+
+            err = make("C040", "the token or cost budget of this run was reached", **budget_state)
+            _write_json(summary, err)
+            click.echo(f"Budget reached: {budget_state}. Resume the remaining tasks with --resume.", err=True)
+            sys.exit(EXIT_PENDING)
+        _write_json(summary)
+        if summary and (summary.get("incomplete") or summary.get("not_recorded")):
+            n = len(summary.get("incomplete", [])) + len(summary.get("not_recorded", []))
+            click.echo(f"Completed with {n} incomplete task(s): see `synesis-coder status`.", err=True)
+            sys.exit(EXIT_PENDING)
+        return result
+
+    wrapper = click.option(
+        "--budget-cost", "budget_cost", default=None, type=float,
+        help="Stop starting new model calls once the run reaches this cost in US$ "
+             "(needs SYNESIS_CODER_PRICE_IN/_OUT, US$ per million tokens). Same as SYNESIS_CODER_BUDGET_COST.",
+    )(wrapper)
+    wrapper = click.option(
+        "--budget-tokens", "budget_tokens", default=None, type=int,
+        help="Stop starting new model calls once the run reaches this many tokens (input + output, "
+             "all clients). Unfinished tasks stay pending (exit 3). Same as SYNESIS_CODER_BUDGET_TOKENS. "
+             "Not --max-tokens, which caps the output of each call.",
+    )(wrapper)
+    wrapper = click.option(
+        "--report-dir", "report_dir", default=None, type=click.Path(path_type=Path),
+        help="Folder for the run report (default: <project>.runs/ next to the .synp).",
+    )(wrapper)
+    wrapper = click.option(
+        "--json", "json_summary", default=None, type=click.Path(path_type=Path),
+        help="Write the run summary (counts, pending and incomplete tasks) as JSON to this file.",
+    )(wrapper)
+    return wrapper
+
+
 def _tty() -> bool:
     return hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
 
@@ -251,9 +385,14 @@ def _build_main_help() -> str:
         ]),
         ("Checking without an LLM", [
             ("anchor",      "Checks that each ITEM excerpt occurs in its source (free, offline)"),
+            ("status",      "Reads the report of the last batch run: counts, pending tasks (no model call)"),
         ]),
         ("Training data", [
             ("finetune",    "Enriches an Alpaca dataset via LLM for fine-tuning"),
+        ]),
+        ("For agents and automation", [
+            ("mcp",         "Runs an MCP server over stdio (needs: pip install synesis-coder[mcp])"),
+            ("schema",      "Prints the JSON Schema of a published output (unit, summary, error, json-output)"),
         ]),
     ]
 
@@ -300,7 +439,14 @@ def _build_main_help() -> str:
             "  --resume         Skips references already annotated in --output-dir.\n"
             "  --split-every N  Writes N references per file instead of one big file.\n"
             "  --per-reference  Writes one .syn per reference.\n"
-            "  --cooldown       Pause between batches: 'auto', seconds, or 0 to disable.",
+            "  --cooldown       Pause between batches: 'auto', seconds, or 0 to disable.\n"
+            "  --verify         Checks the batch after the run (experimental).\n"
+            "\n"
+            "Batch runs (abstract, document, dataset, critique, refine):\n"
+            "  --json FILE      Writes the run summary as JSON (schema: 'synesis-coder schema').\n"
+            "  --budget-tokens N / --budget-cost US$\n"
+            "                   Stops starting model calls at the limit; the rest stays\n"
+            "                   pending (exit 3; abstract continues with --resume).",
             fg="bright_black",
         )
     )
@@ -616,7 +762,7 @@ def main(ctx: click.Context, verbose: int, quiet: int, require_guidelines: bool)
 def item(project, bibref, text, output_format, model, thinking_budget,
          language, max_tokens, temperature, prompt_only, output_path):
     """Generate a Synesis ITEM block from a text excerpt and bibliographic reference."""
-    from synesis_coder.modes.item_mode import process_item
+    from synesis_coder.modes.item_mode import NoAnnotation, process_item
 
     if thinking_budget is not None:
         os.environ["SYNESIS_CODER_THINKING_BUDGET"] = str(thinking_budget)
@@ -635,10 +781,16 @@ def item(project, bibref, text, output_format, model, thinking_budget,
             _emit_prompt(result, project, "item", output_path)
         else:
             click.echo(result)
+    except NoAnnotation as exc:
+        # Nada no stdout: a extensão do VS Code troca a seleção pelo stdout.
+        if exc.reason:
+            click.echo(f"No annotation: {exc.reason}", err=True)
+            return
+        _fail_code("C021", "the model returned no ITEM and gave no reason (inconclusive).")
     except (FileNotFoundError, ValueError, EnvironmentError) as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
     except Exception as exc:
-        click.echo(f"Unexpected error: {exc}", err=True); sys.exit(1)
+        _fail(exc, unexpected=True)
 
 
 @main.command(epilog=_EPILOG_ABSTRACT)
@@ -688,9 +840,18 @@ def item(project, bibref, text, output_format, model, thinking_budget,
               help="Write N references per file (annotations_0001.syn, ...) instead "
                    "of one combined file. Cuts only at record boundaries. "
                    "Mutually exclusive with --per-reference.")
+@click.option("--verify", is_flag=True, default=False,
+              help="Experimental: triage each ITEM (anchoring, new concept, short label absent from the excerpt); send only "
+                   "the suspects to the critic (SYNESIS_CODER_CRITIQUE_MODEL) and repair them.")
+@click.option("--verify-threshold", "verify_threshold", default=0.20, type=float, show_default=True,
+              help="Critic divergence at or above which a suspect ITEM is repaired.")
+@click.option("--verify-rounds", "verify_rounds", default=2, type=click.IntRange(0, 5), show_default=True,
+              help="Repair rounds per suspect ITEM.")
+@_batch_exit
 def abstract(project, bib_path, output_dir, concurrent, batch_size, per_reference,
              output_format, model, thinking_budget, language, max_tokens, temperature,
-             debug, prompt_only, overwrite, backup, cooldown, resume, split_every):
+             debug, prompt_only, overwrite, backup, cooldown, resume, split_every,
+             verify, verify_threshold, verify_rounds):
     """Process a .bib corpus in batch, generating Synesis annotations (SOURCE + ITEMs)."""
     concurrent = get_concurrent(5, concurrent)
     from synesis_coder.modes.abstract_mode import process_abstract
@@ -718,7 +879,8 @@ def abstract(project, bib_path, output_dir, concurrent, batch_size, per_referenc
                                   prompt_only=prompt_only,
                                   overwrite=overwrite, backup=backup,
                                   cooldown=cooldown, resume=resume,
-                                  split_every=split_every)
+                                  split_every=split_every, verify=verify,
+                                  verify_threshold=verify_threshold, verify_rounds=verify_rounds)
         if prompt_only:
             # --output-dir é uma PASTA neste modo; o dump é um arquivo dentro dela.
             dest = (output_dir / f"{project.stem}_abstract_prompt.md") if output_dir else None
@@ -726,11 +888,11 @@ def abstract(project, bib_path, output_dir, concurrent, batch_size, per_referenc
         else:
             click.echo(result)
     except FileExistsError as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
     except (FileNotFoundError, ValueError, EnvironmentError) as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
     except Exception as exc:
-        click.echo(f"Unexpected error: {exc}", err=True); sys.exit(1)
+        _fail(exc, unexpected=True)
 
 
 @main.command(epilog=_EPILOG_DATASET)
@@ -750,6 +912,7 @@ def abstract(project, bib_path, output_dir, concurrent, batch_size, per_referenc
 @click.option("--language", default=None, help="Output language for free-text fields (e.g. pt-BR, en).")
 @click.option("--temperature", default=None, type=float,
               help="Model temperature (0 = deterministic).")
+@_batch_exit
 def dataset(project, output_dir, concurrent, single_file, dataset_glob, model, language, temperature):
     """Process a TOML dataset corpus (INCLUDE DATASET), generating SOURCE + ITEMs per record.
 
@@ -774,9 +937,9 @@ def dataset(project, output_dir, concurrent, single_file, dataset_glob, model, l
             per_record=not single_file, model=model, dataset_glob=dataset_glob,
         ))
     except (FileNotFoundError, ValueError, EnvironmentError) as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
     except Exception as exc:
-        click.echo(f"Unexpected error: {exc}", err=True); sys.exit(1)
+        _fail(exc, unexpected=True)
 
 
 @main.command(epilog=_EPILOG_DOCUMENT)
@@ -815,6 +978,7 @@ def dataset(project, output_dir, concurrent, single_file, dataset_glob, model, l
 @click.option("--prompt-only", "prompt_only", is_flag=True, default=False,
               help="Write the assembled prompt as Markdown and exit. No LLM call. "
                    "Destination: --output, or <project>_document_prompt.md.")
+@_batch_exit
 def document(project, bibref, input_path, output_path, chunk_size, overlap,
              concurrent, output_format, model, thinking_budget, language,
              max_tokens, temperature, debug, overwrite, backup, prompt_only):
@@ -847,11 +1011,11 @@ def document(project, bibref, input_path, output_path, chunk_size, overlap,
         else:
             click.echo(result)
     except FileExistsError as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
     except (FileNotFoundError, ValueError, EnvironmentError) as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
     except Exception as exc:
-        click.echo(f"Unexpected error: {exc}", err=True); sys.exit(1)
+        _fail(exc, unexpected=True)
 
 
 @main.command(epilog=_EPILOG_ONTOLOGY)
@@ -899,6 +1063,8 @@ def ontology(project, output_path, update, concurrent, output_format, model,
     if temperature is not None:
         os.environ["SYNESIS_CODER_TEMPERATURE"] = str(temperature)
 
+    from synesis_coder.ontology_publish import InputsChanged
+
     try:
         result = process_ontology(project_path=project, output_path=output_path,
                                   update=update, concurrent=concurrent,
@@ -909,12 +1075,14 @@ def ontology(project, output_path, update, concurrent, output_format, model,
             _emit_prompt(result, project, "ontology", output_path)
         else:
             click.echo(result)
+    except InputsChanged as exc:
+        _fail(exc, label="Conflict")
     except FileExistsError as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
     except (FileNotFoundError, ValueError, EnvironmentError) as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
     except Exception as exc:
-        click.echo(f"Unexpected error: {exc}", err=True); sys.exit(1)
+        _fail(exc, unexpected=True)
 
 
 @main.command(epilog=_EPILOG_PHASE)
@@ -958,6 +1126,7 @@ def phase(project, phase_name, list_only, output_path, dry_run, overwrite, retry
     """Run a PHASE declared in the .synp: fill its group of template fields (ontology phases)."""
     from synesis_coder.manifest import ManifestConflict
     from synesis_coder.modes.phase_mode import list_phases, run_phase
+    from synesis_coder.ontology_publish import InputsChanged
 
     try:
         if list_only:
@@ -977,10 +1146,10 @@ def phase(project, phase_name, list_only, output_path, dry_run, overwrite, retry
         click.echo(report, nl=False)
     except click.UsageError:
         raise
-    except ManifestConflict as exc:
-        click.echo(f"Conflito: {exc}", err=True); sys.exit(2)
+    except (ManifestConflict, InputsChanged) as exc:
+        _fail(exc, label="Conflict")
     except (FileNotFoundError, ValueError, EnvironmentError, RuntimeError) as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
 
 
 @main.command()
@@ -994,13 +1163,85 @@ def consolidate(project, alias, target, revert, dry_run, backup):
     """Merge a duplicate model entry into the one that remains (ROLE USE); reversible."""
     from synesis_coder.manifest import ManifestConflict
     from synesis_coder.modes.consolidate_mode import consolidate as run
+    from synesis_coder.ontology_publish import InputsChanged
 
     try:
         click.echo(run(project, alias, target, revert=revert, dry_run=dry_run, backup=backup), nl=False)
-    except ManifestConflict as exc:
-        click.echo(f"Conflito: {exc}", err=True); sys.exit(2)
+    except (ManifestConflict, InputsChanged) as exc:
+        _fail(exc, label="Conflict")
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
+
+
+@main.command()
+def mcp():
+    """Start the MCP server (stdio) for agents: project_info, prompt, run_abstract,
+    run_document, run_dataset, status, schema. Runs need an output folder outside the
+    project and a max_tokens cap. Needs: pip install "synesis-coder[mcp]".
+    """
+    from synesis_coder.errors import CoderError
+
+    try:
+        from synesis_coder.mcp_server import main as serve
+        serve()
+    except CoderError as exc:
+        _fail(exc)
+
+
+@main.command()
+@click.argument("name", type=click.Choice(["unit", "summary", "error", "json-output"]))
+def schema(name):
+    """Print a published JSON Schema of the outputs for agents (no model call).
+
+    unit: one line of <run>/units.jsonl; summary: summary.json and `status --json`;
+    error: a structured error; json-output: the file written by --json.
+    """
+    import json as _json
+
+    from synesis_coder.json_schemas import schema as load_schema
+
+    click.echo(_json.dumps(load_schema(name), ensure_ascii=False, indent=2))
+
+
+@main.command()
+@click.argument("project", type=click.Path(exists=True, path_type=Path))
+@click.option("--run", "run_id", default=None, help="Run id (folder name); default: the last run.")
+@click.option("--run-dir", "run_dir", default=None, type=click.Path(exists=True, file_okay=False, path_type=Path),
+              help="Read this report folder directly (e.g. one written with --report-dir).")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Print the summary as JSON (for agents).")
+def status(project, run_id, run_dir, as_json):
+    """Report of a batch run (abstract, dataset, document, critique, refine); no model call.
+
+    Reads <project>.runs/<run>/units.jsonl: tasks expected and recorded, states per
+    dimension, declared absences, pending tasks, and outputs recorded that no longer
+    exist (divergences: shown, not fixed).
+    """
+    import json as _json
+
+    from synesis_coder.run_state import status as read_status
+    from synesis_coder.run_state import summary_line
+
+    try:
+        summary = read_status(project, run_id, run_dir=run_dir)
+    except FileNotFoundError as exc:
+        _fail(exc)
+    if as_json:
+        click.echo(_json.dumps(summary, ensure_ascii=False, indent=2))
+        return
+    click.echo(f"Run {summary['run_id']} ({summary['mode']}), started {summary['started']}"
+               + (" — in progress" if summary.get("in_progress") else ""))
+    click.echo(summary_line(summary))
+    if summary["not_recorded"]:
+        click.echo(f"Not recorded (not evaluated): {len(summary['not_recorded'])} — "
+                   + ", ".join(summary["not_recorded"][:10]))
+    if summary["pending"]:
+        click.echo(f"Pending: {', '.join(summary['pending'][:20])}"
+                   + (" ..." if len(summary["pending"]) > 20 else ""))
+    if summary["divergences"]:
+        click.echo("Outputs recorded but missing: " + ", ".join(summary["divergences"]))
+    if summary.get("truncated_tail"):
+        click.echo("Note: the last line of the report was incomplete (interrupted run); ignored.")
+    click.echo(summary["run_dir"])
 
 
 @main.command()
@@ -1028,7 +1269,7 @@ def review(project, phase_name, unit, size, stratify, seed, output_path, score_p
             click.echo(review_mode.sample(project, phase_name, unit=unit, size=size,
                                           stratify=stratify, seed=seed, output=output_path), nl=False)
     except (FileNotFoundError, ValueError) as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
 
 
 @main.command(epilog=_EPILOG_CRITIQUE)
@@ -1051,6 +1292,7 @@ def review(project, phase_name, unit, size, stratify, seed, output_path, score_p
               help="LLM model ID (overrides SYNESIS_CODER_CRITIQUE_MODEL).")
 @click.option("--debug", "debug_mode", is_flag=True, default=False,
               help="Enable DEBUG log with raw LLM response per ITEM.")
+@_batch_exit
 def critique(syn_file, project_path, output_path, concurrent, sensitivity,
              suspicion_threshold, output_format, model, debug_mode):
     """[ACT Phase 2] Review .syn annotations and emit .synr with correction suggestions."""
@@ -1072,9 +1314,9 @@ def critique(syn_file, project_path, output_path, concurrent, sensitivity,
                                     model=resolved_model, suspicion_threshold=suspicion_threshold,
                                     format=output_format, debug=debug_mode))
     except (FileNotFoundError, ValueError, EnvironmentError) as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
     except Exception as exc:
-        click.echo(f"Unexpected error: {exc}", err=True); sys.exit(1)
+        _fail(exc, unexpected=True)
 
 
 _EPILOG_ANCHOR = _ex(
@@ -1138,10 +1380,7 @@ def anchor(syn_file, project_path, field, strict, source_dir, literal, json_path
     try:
         resolved = _resolve_project(Path(syn_file), project_path)
         if resolved is None:
-            click.echo(
-                "Error: .synp project not found. Use --project.", err=True
-            )
-            sys.exit(1)
+            _fail_code("C002", ".synp project not found. Use --project.")
 
         from synesis_coder.project_loader import load_project
         ctx = load_project(resolved, load_annotations=False)
@@ -1157,12 +1396,8 @@ def anchor(syn_file, project_path, field, strict, source_dir, literal, json_path
                     # The same cleaning the `document` mode applies before coding.
                     sources[path.stem] = clean_document(read_document(path))
         if not bib_content and not sources:
-            click.echo(
-                "Error: no source text: the project has no bibliography and no "
-                "--source-dir was given.",
-                err=True,
-            )
-            sys.exit(1)
+            _fail_code("C030", "no source text: the project has no bibliography and no "
+                       "--source-dir was given.")
 
         content = Path(syn_file).read_text(encoding="utf-8")
         total = len(re.findall(r"^ITEM\s+@\S+\s*$", content, re.MULTILINE))
@@ -1188,11 +1423,11 @@ def anchor(syn_file, project_path, field, strict, source_dir, literal, json_path
                 _json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
         if strict and not summary["verified"]:
-            sys.exit(1)
+            sys.exit(EXIT_PENDING)
     except (FileNotFoundError, ValueError, EnvironmentError) as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
     except Exception as exc:
-        click.echo(f"Unexpected error: {exc}", err=True); sys.exit(1)
+        _fail(exc, unexpected=True)
 
 
 @main.command(epilog=_EPILOG_NORMALIZE)
@@ -1231,9 +1466,9 @@ def normalize(synr_files, project_path, output_dir, concurrent, confidence_thres
                                      confidence_threshold=confidence_threshold,
                                      inventory_path=inventory_path, format=output_format))
     except (FileNotFoundError, EnvironmentError) as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
     except Exception as exc:
-        click.echo(f"Unexpected error: {exc}", err=True); sys.exit(1)
+        _fail(exc, unexpected=True)
 
 
 @main.command(epilog=_EPILOG_INCORPORATE)
@@ -1258,11 +1493,11 @@ def incorporate(synr_file, project_path, output_path, output_format, overwrite, 
                                        output_path=output_path, format=output_format,
                                        overwrite=overwrite, backup=backup))
     except FileExistsError as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
     except (FileNotFoundError, ValueError) as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
     except Exception as exc:
-        click.echo(f"Unexpected error: {exc}", err=True); sys.exit(1)
+        _fail(exc, unexpected=True)
 
 
 @main.command(epilog=_EPILOG_REFINE)
@@ -1292,6 +1527,7 @@ def incorporate(synr_file, project_path, output_path, output_format, overwrite, 
               help="Create a .bak copy of the existing output before overwriting.")
 @click.option("--debug", "debug_mode", is_flag=True, default=False,
               help="Enable DEBUG log with raw LLM responses per ITEM.")
+@_batch_exit
 def refine(syn_file, project_path, output_path, concurrent, max_iter,
            suspicion_threshold, critique_model, refine_model, thinking_budget,
            output_format, overwrite, backup, debug_mode):
@@ -1317,12 +1553,8 @@ def refine(syn_file, project_path, output_path, concurrent, max_iter,
         if output_path is not None:
             resolved_out = Path(output_path).resolve()
             if resolved_out == Path(syn_file).resolve() and not overwrite:
-                click.echo(
-                    "Error: --output points to the input file. "
-                    "Choose another path or use --overwrite --backup explicitly.",
-                    err=True,
-                )
-                sys.exit(1)
+                _fail_code("C003", "--output points to the input file. "
+                           "Choose another path or use --overwrite --backup explicitly.")
 
         click.echo(process_refine(
             syn_path=syn_file, project_path=project_path, output_path=output_path,
@@ -1332,11 +1564,11 @@ def refine(syn_file, project_path, output_path, concurrent, max_iter,
             format=output_format, overwrite=overwrite, backup=backup, debug=debug_mode,
         ))
     except FileExistsError as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
     except (FileNotFoundError, ValueError, EnvironmentError) as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
     except Exception as exc:
-        click.echo(f"Unexpected error: {exc}", err=True); sys.exit(1)
+        _fail(exc, unexpected=True)
 
 
 @main.command(epilog=_EPILOG_FINETUNE)
@@ -1375,11 +1607,11 @@ def finetune(project_path, input_path, output_path, enrich, concurrent,
                                     format=output_format, overwrite=overwrite,
                                     backup=backup))
     except FileExistsError as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
     except (FileNotFoundError, ValueError, EnvironmentError) as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
     except Exception as exc:
-        click.echo(f"Unexpected error: {exc}", err=True); sys.exit(1)
+        _fail(exc, unexpected=True)
 
 
 @main.command(epilog=_EPILOG_SUGGEST)
@@ -1399,6 +1631,6 @@ def suggest(project, text, output_format, model):
         click.echo(process_suggest(project_path=project, text=text,
                                    format=output_format, model=model))
     except (FileNotFoundError, ValueError, EnvironmentError) as exc:
-        click.echo(f"Error: {exc}", err=True); sys.exit(1)
+        _fail(exc)
     except Exception as exc:
-        click.echo(f"Unexpected error: {exc}", err=True); sys.exit(1)
+        _fail(exc, unexpected=True)

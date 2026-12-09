@@ -29,7 +29,7 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install -e ".[dev]"
+        pip install -e ".[dev,mcp]"
 
     # Nao tolerar exit code 5 ("no tests collected"). Uma suite que nao coleta
     # nada — por erro de import numa dependencia, por exemplo — passaria como
@@ -66,7 +66,7 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install -e ".[dev]"
+        pip install -e ".[dev,mcp]"
 
     - name: Run Ruff (linter)
       run: |

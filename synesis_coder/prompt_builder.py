@@ -19,6 +19,8 @@ from typing import List, Optional
 
 from synesis.ast.nodes import FieldSpec, FieldType
 
+from synesis_coder import codebook
+
 # ---------------------------------------------------------------------------
 # Ponto de entrada público
 # ---------------------------------------------------------------------------
@@ -102,6 +104,11 @@ def _build_system_prompt(ctx: dict) -> str:
     code_section = _build_code_index_section(ctx["code_index"])
     if code_section:
         parts.append(code_section)
+
+    # Codebook interno: fichas dos conceitos mais usados (só na extração)
+    cards_section = _build_concept_cards_section(ctx)
+    if cards_section:
+        parts.append(cards_section)
 
     # Índice de tópicos existentes
     topic_section = _build_topic_index_section(ctx["topic_index"])
@@ -286,6 +293,11 @@ def _build_values_system_prompt(ctx: dict, scope: str) -> str:
     if code_section:
         parts.append(code_section)
 
+    # Codebook interno: fichas dos conceitos mais usados (só na extração)
+    cards_section = _build_concept_cards_section(ctx)
+    if cards_section:
+        parts.append(cards_section)
+
     topic_section = _build_topic_index_section(ctx["topic_index"])
     if topic_section:
         parts.append(topic_section)
@@ -300,7 +312,7 @@ def _build_values_user_message(bibref: str, text: str) -> str:
     return (
         f"BIBREF: @{bibref}\n"
         f"<text>{text}</text>\n\n"
-        "Return the JSON object of values for the corresponding annotation(s)."
+        "Return the JSON object of values for the corresponding annotation(s).\n\nIf the text contains nothing to annotate under the ITEM FIELDS, return an empty `items` array and say why in `absence_reason`; otherwise set `absence_reason` to an empty string."
     )
 
 
@@ -318,7 +330,7 @@ def _build_values_document_message(
         f"BIBREF: @{bibref}\n"
         f"{position_note}"
         f"<text>{chunk}</text>\n\n"
-        "Return the JSON object of values for the corresponding annotation(s)."
+        "Return the JSON object of values for the corresponding annotation(s).\n\nIf the text contains nothing to annotate under the ITEM FIELDS, return an empty `items` array and say why in `absence_reason`; otherwise set `absence_reason` to an empty string."
     )
 
 
@@ -332,6 +344,9 @@ def _build_item_fields_section(ctx: dict, json_path: bool = False) -> str:
         return ""
 
     lines = ["ITEM FIELDS (generate all REQUIRED fields; OPTIONAL only when relevant):"]
+    # Codebook interno: exemplos equilibrados por relação/valor (só na extração; o crítico
+    # monta os campos por _build_critique_item_criteria e não os recebe)
+    examples = codebook.for_prompt(ctx)[1]
 
     for name, spec in item_fields.items():
         req_label = "REQUIRED" if name in required_item else "OPTIONAL"
@@ -340,6 +355,8 @@ def _build_item_fields_section(ctx: dict, json_path: bool = False) -> str:
         )
         lines.append(f"\n  {name} ({spec.type.name}) [{req_label}]:")
         lines.append(f"    {instruction}")
+        if examples.get(name):
+            lines.append(examples[name])
 
     return "\n".join(lines)
 
@@ -511,6 +528,11 @@ def _format_values(spec: FieldSpec) -> List[str]:
     return lines
 
 
+def _build_concept_cards_section(ctx: dict) -> str:
+    """Fichas do codebook interno (`codebook.py`); "" quando desligado ou sem anotações."""
+    return codebook.for_prompt(ctx)[0]
+
+
 def _build_code_index_section(code_index: dict, framing: str = "extraction") -> str:
     """Gera seção de conceitos existentes para o prompt.
 
@@ -649,7 +671,7 @@ def _build_abstract_system_prompt(ctx: dict) -> str:
         "- Do NOT use markdown, backticks (```) or any extra formatting\n"
         "- Do NOT add explanations, comments or any text outside the blocks\n"
         "- If the abstract contains nothing to annotate under the template, "
-        "generate only the SOURCE block"
+        "generate only the SOURCE block, followed by one line: # $absence: <why>"
     )
 
     lang = ctx.get("output_language")
@@ -681,6 +703,11 @@ def _build_abstract_system_prompt(ctx: dict) -> str:
     code_section = _build_code_index_section(ctx["code_index"])
     if code_section:
         parts.append(code_section)
+
+    # Codebook interno: fichas dos conceitos mais usados (só na extração)
+    cards_section = _build_concept_cards_section(ctx)
+    if cards_section:
+        parts.append(cards_section)
 
     # Índice de tópicos existentes
     topic_section = _build_topic_index_section(ctx["topic_index"])
@@ -762,6 +789,9 @@ def build_abstract_values_prompt(ctx: dict, bibref: str, abstract: str) -> List[
         f"BIBREF: @{bibref}\n"
         f"<abstract>{abstract}</abstract>\n\n"
         "Extract structured values for the SOURCE block and all ITEM blocks."
+        "\n\nIf the abstract contains nothing to annotate under the ITEM FIELDS, return "
+        "an empty `items` array (the SOURCE values are still required) and say why in "
+        "`absence_reason`; otherwise set `absence_reason` to an empty string."
     )
     return [
         {"role": "system", "content": system_text, "cache": True},
@@ -813,6 +843,11 @@ def _build_abstract_values_system_prompt(ctx: dict) -> str:
     code_section = _build_code_index_section(ctx["code_index"])
     if code_section:
         parts.append(code_section)
+
+    # Codebook interno: fichas dos conceitos mais usados (só na extração)
+    cards_section = _build_concept_cards_section(ctx)
+    if cards_section:
+        parts.append(cards_section)
 
     topic_section = _build_topic_index_section(ctx["topic_index"])
     if topic_section:
@@ -866,7 +901,7 @@ def _build_user_message(bibref: str, text: str) -> str:
     return (
         f"BIBREF: @{bibref}\n"
         f"<text>{text}</text>\n\n"
-        "Generate the corresponding Synesis ITEM block(s)."
+        "Generate the corresponding Synesis ITEM block(s).\n\nIf the text contains nothing to annotate under the ITEM FIELDS, write no ITEM block and write instead one line: # $absence: <why>"
     )
 
 
@@ -946,7 +981,7 @@ def _build_document_user_message(
         f"{position_note}"
         f"<text>{chunk}</text>\n\n"
         "Generate the corresponding Synesis ITEM block(s). "
-        "Do NOT generate a SOURCE block."
+        "Do NOT generate a SOURCE block.\n\nIf the text contains nothing to annotate under the ITEM FIELDS, write no ITEM block and write instead one line: # $absence: <why>"
     )
 
 

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://synesis-lang.org/schemas/coder/json-output.schema.json",
+  "title": "synesis-coder --json output",
+  "description": "File written by --json on batch commands: the run summary, or, when the command fails before or during the run, an object with an error (and the partial summary fields when there are any). The exit code is unchanged: 0 ok, 1 failure, 2 usage, 3 pending, 4 conflict.",
+  "anyOf": [
+    {
+      "$ref": "summary.schema.json"
+    },
+    {
+      "type": "object",
+      "required": [
+        "error"
+      ],
+      "properties": {
+        "error": {
+          "$ref": "error.schema.json"
+        }
+      },
+      "additionalProperties": true
+    }
+  ]
+}

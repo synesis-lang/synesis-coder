@@ -85,6 +85,15 @@ def _get_model() -> str:
     return os.environ.get("SYNESIS_CODER_MODEL", "claude-opus-4-6")
 
 
+def get_critique_model() -> Optional[str]:
+    """Modelo da fase de CRÍTICA: `SYNESIS_CODER_CRITIQUE_MODEL`, ou None (usa o modelo global).
+
+    A variável estava documentada no critique e no refine, mas nenhum código a lia: sem
+    `--model`/`--critique-model`, o crítico era o próprio modelo gerador.
+    """
+    return os.environ.get("SYNESIS_CODER_CRITIQUE_MODEL", "").strip() or None
+
+
 def get_critique_connection() -> dict:
     """Resolve a conexão (backend/api_url/api_key) da fase de CRÍTICA.
 
@@ -624,6 +633,9 @@ class LLMClient:
         # Acumulador de tokens da sessao (exposto publicamente para os modos)
         from synesis_coder.token_usage import TokenUsage
         self.usage = TokenUsage()
+        # Teto de tokens/custo da execução (budget.py): este cliente conta para ele.
+        from synesis_coder import budget as _budget
+        _budget.register(self.usage)
 
         # Flag thread-local: marcado em fix()/fix_async() para que _record_usage()
         # saiba que a proxima chamada e uma correcao. threading.local() garante
@@ -668,7 +680,10 @@ class LLMClient:
 
     @staticmethod
     def _build_fix_messages(
-        previous_output: str, errors: str, system: Optional[str] = None
+        previous_output: str,
+        errors: str,
+        system: Optional[str] = None,
+        generation_messages: Optional[List[dict]] = None,
     ) -> List[dict]:
         """Monta as mensagens da chamada de correção.
 
@@ -680,7 +695,26 @@ class LLMClient:
            output a cada iteração do loop de correção.
         2. Sendo byte-a-byte idêntico ao da geração, o prefixo casa com o cache
            já gravado — o reenvio custa ~0.1x (Anthropic) em vez de 1.0x.
+
+        `generation_messages` (0.16.0): as mensagens da geração em texto livre, com o
+        texto-fonte. Quando vêm, a correção as reenvia e acrescenta o pedido ao fim da
+        última mensagem do usuário, como já fazia a correção pelo caminho JSON; o
+        modelo corrige vendo a fonte, e não só o bloco e os erros.
         """
+        request = (
+            "The generated output contains Synesis syntax errors. "
+            "Fix it so it becomes valid.\n\n"
+            "OUTPUT WITH ERRORS:\n"
+            f"```\n{previous_output}\n```\n\n"
+            "COMPILER ERRORS:\n"
+            f"{errors}\n\n"
+            "Output only the corrected block(s), no explanations."
+        )
+        if generation_messages:
+            fixed = [dict(m) for m in generation_messages]
+            fixed[-1]["content"] = fixed[-1]["content"] + "\n\n" + request
+            fixed[-1]["cache"] = False
+            return fixed
         messages: List[dict] = []
         if system:
             messages.append({"role": "system", "content": system, "cache": True})
@@ -709,6 +743,7 @@ class LLMClient:
         max_tokens: int = _DEFAULT_MAX_TOKENS,
         system: Optional[str] = None,
         schema: Optional[dict] = None,
+        generation_messages: Optional[List[dict]] = None,
     ) -> str:
         """Solicita correção de output inválido com base nos erros do compilador.
 
@@ -722,11 +757,15 @@ class LLMClient:
             schema: JSON Schema da geração. Quando fornecido e o backend
                 suporta, a correção mantém as garantias estruturais em vez de
                 voltar ao texto livre.
+            generation_messages: Mensagens da geração em texto livre (com o
+                texto-fonte). Ver _build_fix_messages.
 
         Returns:
             Novo output corrigido.
         """
-        fix_messages = self._build_fix_messages(previous_output, errors, system)
+        fix_messages = self._build_fix_messages(
+            previous_output, errors, system, generation_messages
+        )
         self._correction_local.is_correction = True
         use_schema = schema if (schema is not None and self.supports_json_schema()) else None
         self._wait_if_rate_limited()
@@ -789,14 +828,17 @@ class LLMClient:
         context: Optional[tuple] = None,
         system: Optional[str] = None,
         schema: Optional[dict] = None,
+        generation_messages: Optional[List[dict]] = None,
     ) -> str:
         """Versão assíncrona de fix() — solicita correção de output inválido.
 
         `system` e `schema` seguem a semântica de fix(): sem eles a correção
         roda cega (comportamento antigo); com eles preserva as GUIDELINES e as
-        garantias estruturais da geração.
+        garantias estruturais da geração. `generation_messages`: ver fix().
         """
-        fix_messages = self._build_fix_messages(previous_output, errors, system)
+        fix_messages = self._build_fix_messages(
+            previous_output, errors, system, generation_messages
+        )
         use_schema = schema if (schema is not None and self.supports_json_schema()) else None
         # O flag de correcao deve ser setado dentro da thread worker que executa
         # _call_sync_inner, pois threading.local() e por-thread. O wrapper abaixo
@@ -857,6 +899,10 @@ class LLMClient:
         Returns:
             dict parseado, ou None para acionar fallback.
         """
+        # Teto da execução antes de tentar: sem isto, o limite atingido apareceria como
+        # "queda para texto livre" (o caminho JSON captura qualquer exceção).
+        from synesis_coder import budget as _budget
+        _budget.check()
         if not self.supports_json_schema():
             return None
 
@@ -1131,6 +1177,10 @@ class LLMClient:
         """
         from tenacity import retry, retry_if_exception_type, stop_after_attempt
 
+        # Teto da execução: com o limite atingido, a chamada não começa (C040).
+        from synesis_coder import budget as _budget
+        _budget.check()
+
         # Env override de temperatura — aplicado a todos os backends e modos analíticos.
         # Tem precedência sobre o argumento; None significa "deixar o modelo decidir".
         env_temp = _get_env_temperature()
@@ -1182,6 +1232,9 @@ class LLMClient:
                 reraise=True,
             )
             def _call_with_retry() -> str:
+                # Cada tentativa confere o teto: durante a espera entre tentativas outra
+                # chamada pode ter consumido o saldo (achado 4 da revisão de 2026-12-09).
+                _budget.check()
                 create_kwargs: dict = {
                     "model": self.model,
                     "messages": api_messages,
@@ -1294,6 +1347,7 @@ class LLMClient:
                 reraise=True,
             )
             def _call_with_retry() -> str:
+                _budget.check()  # cada tentativa confere o teto (ver o caminho OpenAI)
                 kwargs = _build_kwargs()
                 try:
                     response = self._anthropic_create(kwargs)

@@ -33,6 +33,15 @@ _FIX_REJECTED_MSG = (
 )
 
 
+def _gen_kw(generation_messages: Optional[List[dict]]) -> dict:
+    """Argumento opcional da correção em texto livre: só vai quando há mensagens.
+
+    Clientes injetados antigos (que não conhecem o parâmetro) continuam funcionando
+    quando o modo não passa as mensagens da geração.
+    """
+    return {"generation_messages": generation_messages} if generation_messages else {}
+
+
 def _fix_system_prompt(ctx: dict, scope: str) -> str | None:
     """Reconstrói o system prompt da geração para reenviar na correção.
 
@@ -224,6 +233,7 @@ def validate_and_fix(
     max_tries: int = 3,
     scope: str = "item",
     json_fix: Optional[JsonFix] = None,
+    generation_messages: Optional[List[dict]] = None,
 ) -> Tuple[str, bool]:
     """Valida output via synesis.load(). Se inválido, solicita correção ao LLM.
 
@@ -278,6 +288,7 @@ def validate_and_fix(
                 raw = _strip_markdown_fences(
                     llm_client.fix(
                         output, last_errors, temperature=temperature, system=fix_system,
+                        **_gen_kw(generation_messages),
                     )
                 )
                 candidate = _extract_item_blocks(raw) or raw
@@ -312,6 +323,7 @@ def validate_and_fix(
             raw = _strip_markdown_fences(
                 llm_client.fix(
                     output, diagnostics, temperature=temperature, system=fix_system,
+                    **_gen_kw(generation_messages),
                 )
             )
             candidate = _extract_item_blocks(raw) or raw
@@ -333,6 +345,7 @@ async def validate_and_fix_async(
     context: tuple | None = None,
     scope: str = "abstract",
     json_fix: Optional[JsonFixAsync] = None,
+    generation_messages: Optional[List[dict]] = None,
 ) -> Tuple[str, bool]:
     """Versão assíncrona de validate_and_fix() para modos de lote.
 
@@ -387,7 +400,7 @@ async def validate_and_fix_async(
                 raw = _strip_markdown_fences(
                     await llm_client.fix_async(
                         output, last_errors, temperature=temperature, context=context,
-                        system=fix_system,
+                        system=fix_system, **_gen_kw(generation_messages),
                     )
                 )
                 candidate = _extract_annotation_blocks(raw) or raw
@@ -430,7 +443,7 @@ async def validate_and_fix_async(
             raw = _strip_markdown_fences(
                 await llm_client.fix_async(
                     output, diagnostics, temperature=temperature, context=context,
-                    system=fix_system,
+                    system=fix_system, **_gen_kw(generation_messages),
                 )
             )
             candidate = _extract_annotation_blocks(raw) or raw
@@ -587,6 +600,7 @@ def validate_ontology_entry(
     llm_client: "LLMClient",
     ontology_key: str = "output.syno",
     max_tries: int = 3,
+    generation_messages: Optional[List[dict]] = None,
 ) -> Tuple[str, bool]:
     """Valida uma entrada ONTOLOGY via synesis.load(). Se inválida, solicita correção.
 
@@ -622,6 +636,7 @@ def validate_ontology_entry(
             raw = _strip_markdown_fences(
                 llm_client.fix(
                     output, last_errors, temperature=temperature, system=fix_system,
+                    **_gen_kw(generation_messages),
                 )
             )
             candidate = _extract_ontology_blocks(raw) or raw
@@ -644,6 +659,7 @@ def validate_ontology_entry(
         raw = _strip_markdown_fences(
             llm_client.fix(
                 output, _fix_diagnostics(result), temperature=temperature, system=fix_system,
+                **_gen_kw(generation_messages),
             )
         )
         candidate = _extract_ontology_blocks(raw) or raw
@@ -665,6 +681,7 @@ async def validate_ontology_entry_async(
     llm_client: "LLMClient",
     ontology_key: str = "output.syno",
     max_tries: int = 3,
+    generation_messages: Optional[List[dict]] = None,
 ) -> Tuple[str, bool]:
     """Versão assíncrona de validate_ontology_entry()."""
     last_errors = ""
@@ -687,6 +704,7 @@ async def validate_ontology_entry_async(
             raw = _strip_markdown_fences(
                 await llm_client.fix_async(
                     output, last_errors, temperature=temperature, system=fix_system,
+                    **_gen_kw(generation_messages),
                 )
             )
             candidate = _extract_ontology_blocks(raw) or raw
@@ -709,6 +727,7 @@ async def validate_ontology_entry_async(
         raw = _strip_markdown_fences(
             await llm_client.fix_async(
                 output, _fix_diagnostics(result), temperature=temperature, system=fix_system,
+                **_gen_kw(generation_messages),
             )
         )
         candidate = _extract_ontology_blocks(raw) or raw

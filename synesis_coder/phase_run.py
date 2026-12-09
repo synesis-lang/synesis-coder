@@ -31,6 +31,7 @@ from synesis_coder.llm_client import LLMClient
 from synesis_coder.ontology_publish import (
     Destination,
     DestinationError,
+    InputsChanged,
     InputSnapshot,
     resolve_destination,
 )
@@ -217,14 +218,14 @@ class PhaseRun:
                 m.status, m.stop_reason = mf.CONFLICT, "destination changed during the run"
                 m.started_at, m.finished_at = self.started, mf.now()
                 m.save()
-            raise RuntimeError(f"{self.dest} was changed during the run; nothing was written. Run again.")
+            raise InputsChanged(f"{self.dest} was changed during the run; nothing was written. Run again.")
         if others_changed:
             names = ", ".join(sorted(p.name for p in others_changed))
             if not self.dry_run:
                 m.status, m.stop_reason = mf.CONFLICT, f"inputs changed during the run: {names}"
                 m.started_at, m.finished_at = self.started, mf.now()
                 m.save()
-            raise RuntimeError(
+            raise InputsChanged(
                 f"Project inputs changed during the run ({names}); nothing was written. "
                 "The proposals were generated and validated against the previous version. Run again."
             )
@@ -316,6 +317,7 @@ def prepare(
     conn = phase_connection(phase, model)
     validate_connection(phase, conn)
 
+    before = InputSnapshot.before_load(project_path)
     ctx = load_project(project_path, load_annotations=True, load_ontology=False,
                        tolerate_annotation_errors=True)
     if not ctx["has_ontology_scope"]:
@@ -332,7 +334,7 @@ def prepare(
     m = mf.Manifest.load(mf.manifest_path(dest, phase.name), phase.name, dest)
     recovered = mf.recover(m, dest)
 
-    snapshot = InputSnapshot.take(project_path, destination)
+    snapshot = InputSnapshot.take(project_path, destination, before=before)
     inputs = {str(p): h for p, h in snapshot.hashes.items()}
     opts = dict(options or {})
     config: Dict[str, Any] = {

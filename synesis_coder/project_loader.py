@@ -16,6 +16,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import synesis
 from synesis.ast.nodes import FieldType, Scope
 
+from synesis_coder.errors import ProjectLoadError, ProjectPathError
+
 try:  # synesis >= 0.13: INCLUDE com arquivo, curinga ou pasta
     from synesis.parser.paths import INCLUDE_EXTENSIONS as _INCLUDE_EXTENSIONS
     from synesis.parser.paths import expand_include as _expand_include
@@ -154,17 +156,40 @@ def load_project(
     project_content = project_path.read_text(encoding="utf-8")
     base_dir = project_path.parent
 
-    # Localizar template referenciado no .synp
-    template_path = _resolve_template_path(project_content, base_dir)
-    if not template_path.exists():
-        raise FileNotFoundError(f"Template not found: {template_path}")
-    template_content = template_path.read_text(encoding="utf-8")
+    files = _read_project_files(project_path)
+    # .bib declarado mas sem entradas (vazio): o compilador ainda valida os bibrefs (E001).
+    bib_declared_empty = False
+    if files is not None:
+        # synesis >= 0.17: a leitura do projeto é a do compilador (mesmo parser do .synp,
+        # mesma expansão de INCLUDE, mesmos erros E063/E073/E074/E075/E076, chaves únicas).
+        # Antes o coder lia por conta própria: aceitava INCLUDE ausente, perdia ontologias
+        # compartilhadas homônimas e seguia um TEMPLATE comentado (revisão de 2026-12-09).
+        _raise_on_read_errors(files, project_path)
+        template_path = Path(files.template_path)
+        template_content = files.template_content
+        project_content = files.project_content
+        _ann, _all_ontology = dict(files.annotation_contents), dict(files.ontology_contents)
+        bib_contents = dict(files.bibliography_contents or {})
+        bib_declared_empty = files.bibliography_contents is not None and not bib_contents
+    else:
+        # synesis 0.16.x: leitura própria do coder (sem as garantias acima).
+        # Caminho fora da pasta do projeto (E075): o compilador recusa, mas o coder lê os
+        # arquivos por conta própria e `synesis.load()` não vê os caminhos.
+        escapes = _escaping_paths(project_content, base_dir)
+        if escapes:
+            raise ProjectPathError(
+                f"Error compiling project '{project_path.name}':\n"
+                + "\n".join(f"[!] Path `{p}` points outside the project folder (E075)" for p in escapes)
+                + "\nOnly an ontology may come from outside the project, with INCLUDE SHARED ONTOLOGY."
+            )
+        template_path = _resolve_template_path(project_content, base_dir)
+        if not template_path.exists():
+            raise FileNotFoundError(f"Template not found: {template_path}")
+        template_content = template_path.read_text(encoding="utf-8")
+        _ann, _all_ontology, bib_contents = _collect_includes(project_content, base_dir)
 
-    # Coletar includes — .bib sempre carregado (necessário para validação)
     annotation_contents: Dict[str, str] = {}
     ontology_contents: Dict[str, str] = {}
-
-    _ann, _all_ontology, bib_contents = _collect_includes(project_content, base_dir)
     # Texto único, na ordem do .synp, para quem procura uma entrada por regex
     # (critique_mode, anchor_check). O compilador recebe os arquivos separados
     # (bibliography_kwargs), para acusar chave repetida entre eles (E089).
@@ -184,9 +209,14 @@ def load_project(
     _template_for_dataset = load_template_from_string(
         template_content, template_path.name
     )
-    dataset_index = _load_dataset(
-        project_content, base_dir, _template_for_dataset, dataset_glob_override
-    )
+    if files is not None and dataset_glob_override is None:
+        # Dataset lido pelo compilador (read_project): mesmos INCLUDE DATASET, comentários
+        # ignorados, arquivo ausente/ilegível já recusado acima (C020).
+        dataset_index = getattr(files, "dataset_index", None)
+    else:
+        dataset_index = _load_dataset(
+            project_content, base_dir, _template_for_dataset, dataset_glob_override
+        )
 
     # Compilar via synesis.load() — única chamada ao compilador
     result = synesis.load(
@@ -195,7 +225,7 @@ def load_project(
         annotation_contents=annotation_contents or None,
         ontology_contents=ontology_contents or None,
         dataset_index=dataset_index,
-        **_bibliography_kwargs(bib_contents),
+        **({"bibliography_contents": {}} if bib_declared_empty else _bibliography_kwargs(bib_contents)),
         project_filename=project_path.name,
         template_filename=template_path.name,
     )
@@ -442,6 +472,27 @@ def assert_input_keys_in_project(ctx: dict, keys: List[str], input_name: str) ->
 # ---------------------------------------------------------------------------
 
 
+def _read_project_files(project_path: Path) -> Any:
+    """`synesis.read_project(...)` quando o compilador o oferece (>= 0.17); senão None."""
+    reader = getattr(synesis, "read_project", None)
+    return reader(project_path) if reader is not None else None
+
+
+def _raise_on_read_errors(files: Any, project_path: Path) -> None:
+    """Erro de leitura do projeto pelo compilador vira exceção do coder (nunca carga parcial)."""
+    if not files.has_errors():
+        return
+    names = {type(e).__name__ for e in files.validation_result.errors}
+    diagnostics = files.get_diagnostics(verbose=False)
+    message = f"Error compiling project '{project_path.name}':\n{diagnostics}"
+    if "IncludePathEscapesProject" in names:
+        raise ProjectPathError(message + "\n(E075) Only an ontology may come from outside the project, "
+                                         "with INCLUDE SHARED ONTOLOGY.")
+    if files.template_content is None:
+        raise FileNotFoundError(f"Template not found for {project_path.name}:\n{diagnostics}")
+    raise ProjectLoadError(message)
+
+
 def _resolve_template_path(project_content: str, base_dir: Path) -> Path:
     """Extrai o caminho do template do conteúdo do .synp."""
     import re
@@ -460,6 +511,11 @@ def project_include_files(project_path: Path) -> List[Dict[str, Any]]:
     padrão)}. A expansão é a do compilador; INCLUDE comentado não conta.
     """
     project_path = Path(project_path)
+    files = _read_project_files(project_path)
+    if files is not None:
+        # a lista do compilador: mesmas chaves (únicas) de load_project
+        return [{"type": inc.include_type, "path": Path(inc.path).resolve(), "key": inc.key,
+                 "shared": inc.shared, "single": inc.single} for inc in files.includes]
     content = project_path.read_text(encoding="utf-8")
     base_dir = project_path.parent
     pattern = re.compile(
@@ -493,6 +549,41 @@ def project_include_files(project_path: Path) -> List[Dict[str, Any]]:
                 "type": include_type, "path": path, "key": key,
                 "shared": shared, "single": single,
             })
+    return out
+
+
+def _escaping_paths(project_content: str, base_dir: Path) -> List[str]:
+    """Caminhos do .synp que escapam da pasta do projeto, pela regra do compilador (E075).
+
+    Vale para o TEMPLATE e para os INCLUDE sem SHARED (literal fora do projeto, ou
+    curinga/pasta cujos arquivos casados ficam fora). INCLUDE SHARED autoriza o alvo
+    externo. Pasta ou curinga vazio não entra aqui: um projeto novo pode ainda não ter
+    anotações, e o compilador trata esse caso à parte.
+    """
+    import re
+
+    from synesis.parser.paths import IncludeError, resolve_include
+
+    out: List[str] = []
+    m = re.search(r'TEMPLATE\s+"([^"]+)"', project_content, re.IGNORECASE)
+    if m and resolve_include(base_dir, m.group(1)).error is IncludeError.ESCAPES_PROJECT:
+        out.append(m.group(1))
+    pattern = re.compile(
+        r'^[ \t]*INCLUDE\s+(SHARED\s+)?(ANNOTATIONS|ONTOLOGY|BIBLIOGRAPHY)\s+"([^"]+)"',
+        re.IGNORECASE | re.MULTILINE,
+    )
+    for match in pattern.finditer(project_content):
+        shared = match.group(1) is not None
+        raw = match.group(3)
+        if shared:
+            continue
+        if _expand_include is not None:
+            exp = _expand_include(base_dir, raw, _INCLUDE_EXTENSIONS.get(match.group(2).upper()),
+                                  shared=False)
+            if exp.error is IncludeError.ESCAPES_PROJECT or exp.outside:
+                out.append(raw)
+        elif resolve_include(base_dir, raw).error is IncludeError.ESCAPES_PROJECT:
+            out.append(raw)
     return out
 
 

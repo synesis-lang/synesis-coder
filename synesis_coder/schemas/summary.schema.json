@@ -1,0 +1,265 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://synesis-lang.org/schemas/coder/summary.schema.json",
+  "title": "synesis-coder run summary (summary.json)",
+  "description": "Summary derived from units.jsonl at the end of a run. Always recomputable from units.jsonl.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "run_id",
+    "mode",
+    "project",
+    "started",
+    "tasks_expected",
+    "tasks_recorded",
+    "not_recorded",
+    "execution",
+    "evaluation",
+    "absences",
+    "pending",
+    "incomplete"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "run_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "mode": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "project": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "started": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "finished": {
+      "type": "string"
+    },
+    "run_dir": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tasks_expected": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "tasks_recorded": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "not_recorded": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "execution": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer"
+      }
+    },
+    "evaluation": {
+      "type": "object",
+      "required": [
+        "structure",
+        "anchoring",
+        "interpretation",
+        "coverage"
+      ],
+      "properties": {
+        "structure": {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "accepted",
+              "rejected",
+              "inconclusive",
+              "not_evaluated",
+              "not_applicable"
+            ]
+          },
+          "additionalProperties": {
+            "type": "integer"
+          }
+        },
+        "anchoring": {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "accepted",
+              "rejected",
+              "inconclusive",
+              "not_evaluated",
+              "not_applicable"
+            ]
+          },
+          "additionalProperties": {
+            "type": "integer"
+          }
+        },
+        "interpretation": {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "accepted",
+              "rejected",
+              "inconclusive",
+              "not_evaluated",
+              "not_applicable"
+            ]
+          },
+          "additionalProperties": {
+            "type": "integer"
+          }
+        },
+        "coverage": {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "accepted",
+              "rejected",
+              "inconclusive",
+              "not_evaluated",
+              "not_applicable"
+            ]
+          },
+          "additionalProperties": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    "absences": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "pending": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "incomplete": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "usage": {
+      "type": "object",
+      "properties": {
+        "generator": {
+          "type": "object",
+          "properties": {
+            "input_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "output_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cache_write_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cache_read_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "total_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "api_calls": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "corrections": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": true
+        },
+        "critic": {
+          "type": "object",
+          "properties": {
+            "input_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "output_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cache_write_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cache_read_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "total_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "api_calls": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "corrections": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    },
+    "budget": {
+      "type": "object"
+    },
+    "error": {
+      "$ref": "error.schema.json"
+    },
+    "in_progress": {
+      "type": "boolean",
+      "description": "status only: true while summary.json does not exist yet"
+    },
+    "divergences": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "status only: recorded outputs that no longer exist"
+    },
+    "runs_available": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": true
+}

@@ -41,6 +41,11 @@ try:  # pragma: no cover - ambiente sem python-dotenv
 except ModuleNotFoundError:
     pass
 
+# Relatório por tarefa (A8): desligado na suíte. Muitos testes rodam os modos contra
+# projetos reais de case-studies, e o relatório criaria `<projeto>.runs/` dentro
+# deles. Os testes do relatório o religam com monkeypatch.
+os.environ["SYNESIS_CODER_REPORT"] = "0"
+
 
 # Corpus de fixtures (projetos reais usados como entrada dos testes).
 # Historicamente fixado em `d:/GitHub/case-studies`, um caminho absoluto da

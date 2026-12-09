@@ -89,7 +89,8 @@ def test_cli_strict_fails_on_unverifiable_and_writes_json(tmp_path: Path):
     out = tmp_path / "anchoring.json"
     r = CliRunner().invoke(main, ["anchor", str(syn), "--project", str(tmp_path / "p.synp"),
                                   "--strict", "--json", str(out)])
-    assert r.exit_code == 1, r.output
+    # 0.16.0: `--strict` sai com 3 (concluído com pendências), não 1 (erro).
+    assert r.exit_code == 3, r.output
     assert "unverifiable" in r.output.lower() and "NOT verified" in r.output
     report = json.loads(out.read_text(encoding="utf-8"))
     assert report["summary"][UNVERIFIABLE] == 1 and report["summary"]["verified"] is False

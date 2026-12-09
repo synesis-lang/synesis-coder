@@ -30,6 +30,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from synesis_coder import manifest as mf
 from synesis_coder.ontology_publish import (
     DestinationError,
+    InputsChanged,
     InputSnapshot,
     resolve_destination,
     validate_changes,
@@ -114,6 +115,7 @@ def consolidate(
     backup: bool = False,
 ) -> str:
     project_path = Path(project_path)
+    before = InputSnapshot.before_load(project_path)
     ctx = load_project(project_path, load_annotations=True, load_ontology=False,
                        tolerate_annotation_errors=True)
     roles = roles_by_field(ctx)
@@ -138,7 +140,7 @@ def consolidate(
     m = mf.Manifest.load(m_path, PHASE_NAME, dest_path)
     if mf.recover(m, dest_path) == mf.INTERRUPTED and m.pending_text is not None:
         logger.warning("Previous consolidation interrupted before the swap; it was not applied.")
-    snapshot = InputSnapshot.take(project_path, destination)
+    snapshot = InputSnapshot.take(project_path, destination, before=before)
     with open(dest_path, encoding="utf-8", newline="") as fh:
         original = fh.read()
     blocks = existing_blocks(original)
@@ -275,7 +277,7 @@ def consolidate(
         return "\n".join(report) + "\n"
     dest_changed, others = snapshot.changed()
     if dest_changed or others:
-        raise RuntimeError("Project inputs changed during the operation; nothing was written. Run again.")
+        raise InputsChanged("Project inputs changed during the operation; nothing was written. Run again.")
     if final and not final.endswith(("\n", "\r\n")):
         final += "\r\n" if "\r\n" in original else "\n"
 
@@ -344,7 +346,7 @@ def _revert(project_path: Path, ctx: dict, destination, snapshot, m: mf.Manifest
         return "\n".join([head + " (dry run, nothing written)"] + notes) + "\n"
     dest_changed, others = snapshot.changed()
     if dest_changed or others:
-        raise RuntimeError("Project inputs changed during the operation; nothing was written. Run again.")
+        raise InputsChanged("Project inputs changed during the operation; nothing was written. Run again.")
     if final and not final.endswith(("\n", "\r\n")):
         final += "\r\n" if "\r\n" in original else "\n"
     m.before = snapshot.hashes.get(destination.path)

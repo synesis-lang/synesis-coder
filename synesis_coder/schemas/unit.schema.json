@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://synesis-lang.org/schemas/coder/unit.schema.json",
+  "title": "synesis-coder run report line (units.jsonl)",
+  "description": "One line of units.jsonl: the run header (type=run, first line) or one task record (type=task). Lines are appended and flushed as tasks finish; a reader may find the last line incomplete while a run is in progress.",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "schema_version",
+        "run_id",
+        "mode",
+        "project",
+        "started",
+        "coder_version",
+        "expected"
+      ],
+      "properties": {
+        "type": {
+          "const": "run"
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "started": {
+          "type": "string"
+        },
+        "coder_version": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "task",
+        "execution",
+        "evaluation",
+        "queue",
+        "at"
+      ],
+      "properties": {
+        "type": {
+          "const": "task"
+        },
+        "task": {
+          "type": "string"
+        },
+        "execution": {
+          "type": "string"
+        },
+        "evaluation": {
+          "type": "object",
+          "required": [
+            "structure",
+            "anchoring",
+            "interpretation",
+            "coverage"
+          ],
+          "properties": {
+            "structure": {
+              "enum": [
+                "accepted",
+                "rejected",
+                "inconclusive",
+                "not_evaluated",
+                "not_applicable"
+              ]
+            },
+            "anchoring": {
+              "enum": [
+                "accepted",
+                "rejected",
+                "inconclusive",
+                "not_evaluated",
+                "not_applicable"
+              ]
+            },
+            "interpretation": {
+              "enum": [
+                "accepted",
+                "rejected",
+                "inconclusive",
+                "not_evaluated",
+                "not_applicable"
+              ]
+            },
+            "coverage": {
+              "enum": [
+                "accepted",
+                "rejected",
+                "inconclusive",
+                "not_evaluated",
+                "not_applicable"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "judged_by": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "absence": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "queue": {
+          "enum": [
+            "pending",
+            "none"
+          ]
+        },
+        "output": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "items": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "at": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    }
+  ]
+}
