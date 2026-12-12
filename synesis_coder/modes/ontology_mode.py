@@ -49,6 +49,8 @@ from synesis_coder.runtime_info import (
 )
 from synesis_coder.schema_builder import build_ontology_schema
 from synesis_coder.syno_merge import (
+    Block,
+    block_entries,
     concept_key,
     entries_by_field,
     existing_blocks,
@@ -229,6 +231,32 @@ def _generation_ctx(ctx: dict) -> dict:
     return gen
 
 
+def _topics_in_blocks(blocks: List[Block], ctx: dict) -> dict:
+    """Tópicos já gravados nos .syno do projeto, lidos do texto dos blocos.
+
+    O modo carrega o projeto sem compilar a ontologia (load_ontology=False, ver
+    etapa 1 de `_process_ontology_async`), e por isso `topic_index` vem vazio.
+    Sem esta leitura, o modelo nunca via os temas existentes e cada conceito novo
+    inventava o seu. Mesma forma de `project_loader._build_topic_index`.
+    """
+    topic_fields = {
+        name for name, spec in ctx.get("ontology_fields", {}).items()
+        if spec.type == FieldType.TOPIC
+    }
+    members: Dict[str, Set[str]] = {}
+    for block in blocks:
+        for entry in block_entries(block)[1]:
+            if entry.name in topic_fields and entry.lines and ":" in entry.lines[0]:
+                value = entry.lines[0].split(":", 1)[1].strip()
+                if value:
+                    members.setdefault(value, set()).add(block.concept)
+    return {
+        "topics": sorted(members),
+        "topic_members": {t: sorted(c) for t, c in members.items()},
+        "empty": not members,
+    }
+
+
 def _plan_work(
     codes: List[str],
     gen_ctx: dict,
@@ -289,7 +317,10 @@ async def _generate_ontology_syno(
     impossível (chaves fora de ONTOLOGY FIELDS são barradas por schema/assembler).
     """
     if llm_client.supports_json_schema():
-        topics = ctx.get("topic_index", {}).get("topics", [])
+        # `_topics_open`: os temas existentes vão ao prompt como sugestão
+        # ("prefer these"), sem `enum` no schema, para que um conceito que não
+        # cabe em nenhum ainda possa criar o seu (modo ontology).
+        topics = [] if ctx.get("_topics_open") else ctx.get("topic_index", {}).get("topics", [])
         schema = build_ontology_schema(ctx, topics=topics)
         messages = build_ontology_values_prompt(ctx, code, semantic_ctx)
         data = await llm_client.call_json_async(messages, schema, temperature=0.0)
@@ -494,13 +525,21 @@ async def _process_ontology_async(
             original = fh.read()
     dest_blocks = existing_blocks(original)
     elsewhere: Set[str] = set()
+    all_blocks: List[Block] = list(dest_blocks.values())
     for other in destination.ontology_files.values():
         try:
-            elsewhere.update(existing_blocks(other.read_text(encoding="utf-8")))
+            other_blocks = existing_blocks(other.read_text(encoding="utf-8"))
         except OSError:
             continue
+        elsewhere.update(other_blocks)
+        all_blocks.extend(other_blocks.values())
 
     gen_ctx = _generation_ctx(ctx)
+    # Temas existentes, lidos do texto dos .syno (a carga não compila a ontologia):
+    # vão ao prompt como sugestão, e não como lista fechada (`_topics_open`).
+    if gen_ctx.get("topic_index", {}).get("empty", True):
+        gen_ctx["topic_index"] = _topics_in_blocks(all_blocks, gen_ctx)
+    gen_ctx["_topics_open"] = True
     if not gen_ctx["ontology_fields"]:
         raise ValueError(
             "The template only has CODE/CHAIN fields in the ONTOLOGY scope: the ontology mode "

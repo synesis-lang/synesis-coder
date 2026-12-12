@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`ontology`: the model now sees the topics already in the project.** The mode loads the project
+  without compiling the ontology (`load_ontology=False`, so an old or incomplete `.syno` never blocks
+  it), and that left `topic_index` empty: the "EXISTING TOPICS" section never reached the prompt and
+  every new concept invented its own theme, even when updating an ontology that already had them.
+  The topics are now read from the text of the project's `.syno` files (the same reading the
+  block merge uses) and offered as suggestions, without an `enum` in the schema, so a concept that
+  fits none can still open a new topic. Checked with Qwen4-35B-A3B (llama.cpp): updating an ontology
+  with 7 topics, the 3 new concepts reused existing topics instead of inventing 2 new ones. The
+  `taxonomy` and `phase` modes, which share the generator, are unchanged.
+
 ## [0.16.0] — 2026-12-09
 
 Requer `synesis>=0.17.0` (leitura do projeto pelo compilador, `synesis.read_project`).
