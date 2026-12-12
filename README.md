@@ -1,17 +1,31 @@
 # synesis-coder
 
-Template-guided qualitative annotation pipeline for Synesis, powered by LLMs.
+**Method-guided AI extraction for Synesis.**
 
-`synesis-coder` reads your project template (`.synt`) and generates, reviews, and
-consolidates valid Synesis blocks — ITEM annotations, project abstracts, batch
-document processing, ONTOLOGY entries, and fine-tuning datasets. Nothing is
-hardcoded: fields, relations, allowed values, and coding instructions all come
-from the project template.
+[Synesis](https://synesis-lang.org) is an open declarative language for knowledge produced by people or by AI: you declare your project's rules, and the compiler checks every representation against them and produces traceable structures for analysis, graphs and AI applications.
+
+The coder is where interpretation meets the method. It reads your project template (`.synt`), turns
+its fields, relations, allowed values and `GUIDELINES` into instructions for a language model, and
+writes the answers back as Synesis blocks that the compiler then checks: ITEM annotations, project
+abstracts, batch document processing, ONTOLOGY entries and fine-tuning datasets. Nothing is
+hardcoded; everything comes from the template. The model proposes; the compiler decides.
+
+[![PyPI version](https://img.shields.io/pypi/v/synesis-coder)](https://pypi.org/project/synesis-coder/)
+[![Python 3.10+](https://img.shields.io/pypi/pyversions/synesis-coder)](https://pypi.org/project/synesis-coder/)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3%20%2B%20exception-blue.svg)](LICENSE)
+
+- **Any model.** Claude, or any OpenAI-compatible endpoint: a cloud provider, a lab server
+  (llama.cpp, vLLM) or Ollama on your own computer.
+- **Built for agents.** An MCP server (`synesis-coder mcp`) with a spending cap you set, published
+  JSON schemas for outputs and errors (`synesis-coder schema`), and a file queue through which an
+  agent can answer in place of the model.
+- **Auditable.** Every run keeps what was asked and what came back; the compiler validates the result
+  against the same template.
 
 ## Requirements
 
 - Python 3.10+
-- [synesis](https://github.com/synesis-lang/synesis) ≥ 0.10.0 installed
+- [synesis](https://github.com/synesis-lang/synesis) ≥ 0.17.0 (installed with the package)
 - An LLM backend: Anthropic API key (`ANTHROPIC_API_KEY`), or an OpenAI-compatible
   endpoint (Ollama, RunPod, Together AI, etc.)
 
@@ -19,10 +33,10 @@ from the project template.
 
 | Package | This version | Requires `synesis` | Python |
 |---|---|---|---|
-| synesis | 0.13.4 | — | ≥3.10 |
-| synesis-coder | 0.14.2 | ≥0.13.3 | ≥3.10 |
-| synesis-lsp | 0.24.0 | ≥0.13.4 | ≥3.10 |
-| synesis-graph | 0.11.0 | ≥0.10.0 | ≥3.10 |
+| synesis | 0.17.0 | — | ≥3.10 |
+| synesis-coder | 0.16.0 | ≥0.17.0 | ≥3.10 |
+| synesis-lsp | 0.25.1 | ≥0.16.0 | ≥3.10 |
+| synesis-graph | 0.13.1 | ≥0.16.0 | ≥3.10 |
 
 ## Installation
 
@@ -605,6 +619,23 @@ See `.env.example` for the complete, commented reference. Key variables:
 | `SYNESIS_CODER_REFINE_MAX_ITER` | no | `2` | Max refinement iterations per ITEM |
 | `SYNESIS_CODER_SUSPICION_THRESHOLD` | no | `0.20` | Minimum suspicion score to flag an ITEM (`critique`, `refine`) |
 | `SYNESIS_CODER_MERGE_CONFIDENCE_THRESHOLD` | no | `0.65` | Minimum confidence to accept a code canonicalization (`normalize`) |
+
+## Synesis ecosystem
+
+| Module | Role | Repository |
+|---|---|---|
+| Compiler | Validates a project against its template and exports the knowledge | [synesis](https://github.com/synesis-lang/synesis) |
+| **Coder** ← you are here | Method-guided AI extraction; agents drive it over MCP | [synesis-coder](https://github.com/synesis-lang/synesis-coder) |
+| Skill | The assistant: teaches the language and runs a project with you, in Claude or OpenCode | [synesis-skill](https://github.com/synesis-lang/synesis-skill) |
+| Graph | Materializes the knowledge in graph databases for queries, metrics and AI agents | [synesis-graph](https://github.com/synesis-lang/synesis-graph) |
+| Explorer | VS Code extension: editing, validation, conceptual navigation, relation views | [synesis-vscode](https://github.com/synesis-lang/synesis-vscode) |
+| LSP | Language server: the compiler's diagnostics in any editor | [synesis-lsp](https://github.com/synesis-lang/synesis-lsp) |
+| Help | Offline language reference for people and agents | [synesis-help](https://github.com/synesis-lang/synesis-help) |
+| Zotero | Sources, highlights and notes enter the project | [zotero-synesis-export](https://github.com/synesis-lang/zotero-synesis-export) |
+
+Website: [synesis-lang.org](https://synesis-lang.org) · Documentation: [English](https://synesis-lang.org/en/) · [Português](https://synesis-lang.org/pt/) · Examples: [case-studies](https://github.com/synesis-lang/case-studies)
+
+---
 
 ## License
 

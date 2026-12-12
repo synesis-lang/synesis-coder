@@ -1,7 +1,7 @@
 [project]
 name = "synesis-coder"
 version = "0.16.0"
-description = "LLM-assisted annotation pipeline for the Synesis ecosystem"
+description = "Method-guided AI extraction for Synesis: a project template becomes instructions for any model, and the compiler checks the output"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "LicenseRef-Synesis-AGPL-3.0-with-Data-Output-Exception"
