@@ -1,6 +1,6 @@
 [project]
 name = "synesis-coder"
-version = "0.16.0"
+version = "0.16.1"
 description = "Method-guided AI extraction for Synesis: a project template becomes instructions for any model, and the compiler checks the output"
 readme = "README.md"
 requires-python = ">=3.10"

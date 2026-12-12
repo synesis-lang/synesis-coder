@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.16.1] — 2026-12-11
+
+Requer `synesis>=0.17.0`.
+
+### Changed
+
+- README and package description present the coder within the Synesis positioning (method-guided AI
+  extraction); the compatibility matrix and the `synesis` requirement are current.
+
 ### Fixed
 
 - **`ontology`: the model now sees the topics already in the project.** The mode loads the project

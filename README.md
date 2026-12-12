@@ -34,7 +34,7 @@ hardcoded; everything comes from the template. The model proposes; the compiler 
 | Package | This version | Requires `synesis` | Python |
 |---|---|---|---|
 | synesis | 0.17.0 | — | ≥3.10 |
-| synesis-coder | 0.16.0 | ≥0.17.0 | ≥3.10 |
+| synesis-coder | 0.16.1 | ≥0.17.0 | ≥3.10 |
 | synesis-lsp | 0.25.1 | ≥0.16.0 | ≥3.10 |
 | synesis-graph | 0.13.1 | ≥0.16.0 | ≥3.10 |
 
