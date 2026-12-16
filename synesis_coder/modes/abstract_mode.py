@@ -38,6 +38,7 @@ from synesis_coder.block_assembler import (
     with_absence,
 )
 from synesis_coder.debug_log import DebugRecorder, now_human
+from synesis_coder.excerpt_overlap import find_overlaps, summarize_overlaps
 from synesis_coder.llm_client import LLMClient, get_critique_connection, get_critique_model
 from synesis_coder.progress import BatchProgress
 from synesis_coder.project_loader import assert_input_keys_in_project, load_project
@@ -50,6 +51,7 @@ from synesis_coder.runtime_info import (
 )
 from synesis_coder.safe_paths import owned_by_other, per_key_path, safe_stem
 from synesis_coder.schema_builder import build_abstract_schema
+from synesis_coder.synonym_reuse import swap_in_text
 from synesis_coder.synr_io import safe_write_output
 from synesis_coder.token_usage import TokenUsage
 from synesis_coder.validator import (
@@ -697,6 +699,18 @@ async def _process_batch(
             entry_index=index_base + position, total_entries=total_entries,
             **({"verifier": verifier} if verifier is not None else {}),
         )
+        if success and ctx.get("synonym_map") is not None:
+            # Conceito novo que é sinônimo de um do vocabulário volta ao preferido (K6).
+            output, _swaps = swap_in_text(output, ctx)
+        if success:
+            # K7: trechos sobrepostos no mesmo registro são avisados, nunca removidos.
+            overlap_note = summarize_overlaps(find_overlaps(
+                output,
+                [name for name, spec in ctx.get("item_fields", {}).items()
+                 if spec.type.name == "QUOTATION"],
+            ))
+            if overlap_note:
+                logger.warning("%s", overlap_note)
         results[position] = (bibref, output)
         oks[position] = success
         if success:
@@ -833,6 +847,16 @@ async def _process_batch(
 # ---------------------------------------------------------------------------
 
 
+def _load_ctx(project_path: Path, phase: Optional[str], **kwargs: Any) -> dict:
+    """`load_project` do modo abstract; com `phase`, o contexto fica restrito a ela (SEP-0003)."""
+    ctx = load_project(project_path, load_annotations=True, until_phase=phase, **kwargs)
+    if phase:
+        from synesis_coder.annotation_phase import extraction_context
+
+        ctx = extraction_context(project_path, phase, ctx)
+    return ctx
+
+
 def process_abstract(
     project_path: Path,
     bib_path: Path,
@@ -855,8 +879,12 @@ def process_abstract(
     verify_threshold: float = VERIFY_THRESHOLD,
     verify_rounds: int = VERIFY_ROUNDS,
     critic: Optional[object] = None,
+    phase: Optional[str] = None,
 ) -> str:
     """Processa corpus .bib em lote, gerando anotações Synesis (.syn).
+
+    `phase`: nome de uma PHASE ANNOTATIONS de extração (sem INPUT); gera só os campos
+    dessa fase e valida até ela (SEP-0003). None = todos os campos.
 
     Args:
         project_path: Caminho para o arquivo .synp.
@@ -891,9 +919,7 @@ def process_abstract(
         # Anotações desatualizadas em relação ao template não devem impedir a
         # inspeção do prompt: revisar as GUIDELINES é justamente o que se faz
         # ENQUANTO o template muda e o corpus antigo ainda não foi migrado.
-        ctx = load_project(
-            project_path, load_annotations=True, tolerate_annotation_errors=True
-        )
+        ctx = _load_ctx(project_path, phase, tolerate_annotation_errors=True)
         return dump_prompt(
             ctx, mode="abstract",
             bibref=first["bibref"], text=first["abstract"],
@@ -910,6 +936,7 @@ def process_abstract(
             client=client,
             verify=verify, verify_threshold=verify_threshold, verify_rounds=verify_rounds,
             critic=critic,
+            phase=phase,
         )
     )
 
@@ -934,6 +961,7 @@ async def _process_abstract_async(
     verify_threshold: float = VERIFY_THRESHOLD,
     verify_rounds: int = VERIFY_ROUNDS,
     critic: Optional[object] = None,
+    phase: Optional[str] = None,
 ) -> str:
     """Implementação assíncrona do processamento de abstracts.
 
@@ -951,7 +979,7 @@ async def _process_abstract_async(
     # e aborta (o try dentro do loop protege só contra .syn malformados surgidos
     # DURANTE a campanha). Se as chaves do --input não estão na bibliografia do
     # projeto, todo registro nasceria com E001 — aborta sem gastar chamada.
-    ctx = load_project(project_path, load_annotations=True)
+    ctx = _load_ctx(project_path, phase)
     assert_input_keys_in_project(ctx, [e["bibref"] for e in entries], bib_path.name)
 
     # 2. Criar diretório de saída
@@ -1001,7 +1029,13 @@ async def _process_abstract_async(
         unit_label="Reference",
         coding_step_title="Step 1 — Coding the abstracts",
     ) if debug else None
-    llm_client = client if client is not None else LLMClient(model=model, recorder=recorder)
+    if client is not None:
+        llm_client = client
+    else:
+        # Com --phase, o modelo e a conexão são os da fase (SYNESIS_CODER_PHASE_<NOME>_*).
+        from synesis_coder.annotation_phase import phase_client_kwargs
+
+        llm_client = LLMClient(**phase_client_kwargs(project_path, phase, model), recorder=recorder)
     runtime_banner(llm_client, format=format, concurrent=concurrent)
     report = RunReport.start(project_path, "abstract", [e["bibref"] for e in entries],
                              model=getattr(llm_client, "model", None))
@@ -1116,7 +1150,7 @@ async def _process_abstract_async(
         # outra ferramenta, edição manual ou versão anterior do coder) não pode
         # abortar uma campanha de horas — seguimos com o ctx do batch anterior.
         try:
-            ctx = load_project(project_path, load_annotations=True)
+            ctx = _load_ctx(project_path, phase)
         except Exception as exc:
             logger.warning(
                 "Batch %d: reloading the project failed (%s) — continuing with the "

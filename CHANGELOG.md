@@ -9,6 +9,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-15
+
+Requires `synesis>=0.18.0` (`--until-phase`, SEP-0003, and the corrected handling of values).
+
+**Read first:** the JSON prompts now say `null` for an optional field with no content (see Changed), so the same
+model can extract a different number of ITEMs; and the `synesis` / `synesis-coder` commands on the PATH may be
+isolated installs of an older version (`pipx`/`uv tool`), which do not know the phase features.
+
+### Added
+
+- **`PHASE ANNOTATIONS` runs** (SEP-0003, accepted 2026-12-15). The unit of a phase follows from its plan: a phase
+  with `INPUT` and only ITEM fields **enriches** existing ITEMs (`synesis-coder phase <project> <name>`):
+  it writes only the phase's fields inside each ITEM, never over a filled field (unless `--overwrite`),
+  rejects an invalid unit alone, and a second run finds nothing to do. A phase without `INPUT`
+  **extracts**: `document` and `abstract` take `--phase <name>`, generate only that phase's fields and
+  validate up to it. An ITEM is located by its source and the fingerprint of its quotation; an ITEM
+  that quotes nothing, or whose quotation repeats, is refused, not guessed. `phase --list` says how to
+  run each annotation phase. A file edited while the model answers is never overwritten: nothing is
+  written to it, the proposal is kept in `<file>.<phase>.proposed` and the report says to run again.
+  The rebuilt file is validated whole before writing; repeated field occurrences (bundles) are kept.
+  With `--phase`, `document` and `abstract` use the phase's model and connection
+  (`SYNESIS_CODER_PHASE_<NAME>_*`).
+- **Annotation phases are resumable.** `<project>.<phase>.manifest.json` beside the `.synp` records each
+  validated proposal as it arrives (every 5 units and on exit, even on Ctrl-C or an exception). A run that
+  died is resumed by the next one: the stored proposals with the same input and configuration are reused
+  **without calling the model** (and still pass the barrier against the current file). A unit rejected with
+  the same input is not retried without `--retry-rejected`; a failed model call is not remembered; the
+  proposals of a file that changed during the run are kept and reused. A change of model, fields, algorithm
+  or template drops the stored proposals. `--dry-run` reads the manifest and writes nothing; `phase --list`
+  shows the last run of each annotation phase.
+  The manifest is written every 5 proposals and on exit: an abrupt kill (power loss, `kill -9`) can repeat up
+  to 4 model calls on the next run; a normal exit, an exception or Ctrl-C loses none.
+- **The enrichment phase no longer fills OPTIONAL fields it has nothing for.** The system prompt told the
+  model to omit an optional field with no content, while the JSON schema requires the key (optional fields
+  accept `null`); with an instruction it could not follow, the model filled them. The enrichment prompt now
+  says to return `null` and adds a generic rule (no field names) to answer `null` unless the ITEM text states
+  it. On the pilot, an optional field went from 19 to 9 of 19 ITEMs, the other optional field from 3 to 1,
+  and the classification stayed the same in 18 of 19. Stored proposals of the previous prompt are not reused
+  (`enrich-2`).
+- **Prompts of the JSON path now say `null` for an OPTIONAL field with no content, not "omit"** (`document`,
+  `abstract`, `item` and `ontology`, and the SOURCE values prompt). The schema requires every key (`strict: True`;
+  an optional field accepts `null`) and the assembler drops `None`, so "omit" asked for something the schema
+  does not allow. The free-text prompts, which have no schema, still say to omit. **Expect the extraction to
+  change** with the same model: on the pilot's single call (3 short documents, one run each) the number of
+  ITEMs went from 22 to 29, with the same recall of the core evidence (14 of 20) and 100% literal excerpts;
+  the optional field filled without support did not drop in absolute terms (4 of 22 before, 4 of 29 after).
+- **The excerpt is checked against the source inside the correction loop** (`document`). An excerpt that
+  is not in the source, or that ends with a section heading of it, becomes a correction request instead
+  of being found out afterwards by `anchor`. `SYNESIS_CODER_QUOTE_CHECK=0` turns it off,
+  `SYNESIS_CODER_QUOTE_LITERAL=1` requires the exact text, `SYNESIS_CODER_QUOTE_HEADINGS=0` turns off
+  the heading rule only.
+- **Synonyms in concept reuse.** With a vocabulary that declares `ROLE LABEL ALTERNATIVE`, the list
+  "EXISTING PROJECT CONCEPTS" shows each concept with its alternative labels, and a NEW concept whose
+  normalized name is an unambiguous synonym is replaced by the preferred one (each replacement is logged;
+  an ambiguous synonym is only warned). Only CODE and CHAIN values are touched; a quotation, text or
+  memo is never changed, and a replacement that would alter a quotation is undone. `document` and `abstract`.
+- **Overlapping excerpts are warned about, never removed** (`document`, `abstract`): exact, contained and
+  partial overlap between ITEMs of the same source.
+
+### Fixed
+
+- **One recognition of the fields of an ITEM** (`item_structure.py`). Several modules rebuilt the structure
+  of an ITEM with their own regular expressions, and all took a CONTINUATION line of a value for a field
+  (the grammar's rule: fields share one indentation, a deeper line continues the previous value, and a
+  value may start on the next line). Fixed in the anchor, the phase inventory and merge, the synonym
+  swap, the concept list and the quotation read by the critic:
+  - a text field written as `nota:` followed by an indented `conceitos: x` line was altered by the
+    synonym swap, while the real CODE field stayed as it was (the swap now changes only CODE and CHAIN
+    values, and undoes itself if any other field would change);
+  - an indented line of a quotation that looked like a field (`categoria: B`) made the phase executor
+    think the field was filled, and the run ended with "nothing to do" on an incomplete project;
+  - such a line also entered the concept list shown to the model between batches, and a note line that
+    looked like the quotation was taken as the quotation by the critic.
+  Checked against the original code on 509 ITEMs of the Observatório (8 fields each) and 4,422 ITEMs of the
+  procedures runs: no difference in any result.
+- **`--overwrite` no longer keeps an old optional value the model now answers `null` for.** The assembler
+  drops `null`, so the new category was written next to the justification of the previous one. With
+  `--overwrite`, a phase field answered `null` is removed; without it nothing is removed. The stored
+  proposal remembers what to clear, so resuming gives the same result.
+
+### Changed
+
+- **One invalid ITEM no longer sinks the whole chunk** (`document`). After the corrections are exhausted,
+  each ITEM is validated alone: the valid ones go to the `.syn`, only the invalid ones to `.rejected`.
+  If the survivors do not validate together, the old behaviour applies (the whole chunk is rejected).
+
 ## [0.16.1] — 2026-12-11
 
 Requer `synesis>=0.17.0`.

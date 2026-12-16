@@ -71,34 +71,14 @@ def _iter_items(content: str) -> Iterator[tuple[str, int, list[str]]]:
 def _field_values(body_lines: list[str], field: str) -> list[str]:
     """Todos os valores de um campo no corpo de um ITEM, com as linhas de continuação.
 
-    Um campo pode aparecer mais de uma vez no ITEM (BUNDLE) e um valor pode
-    seguir em linhas mais recuadas (`campo: valor` + continuação) ou começar na
-    linha seguinte (`campo:` sozinho). Antes só a 1ª linha do 1º valor era lida.
+    Um campo pode aparecer mais de uma vez no ITEM (BUNDLE) e um valor pode seguir em linhas mais
+    recuadas (`campo: valor` + continuação) ou começar na linha seguinte (`campo:` sozinho). Só
+    conta uma ocorrência REAL do campo: uma linha mais recuada que parece `campo: valor` é texto
+    do valor anterior (revisão de 2026-12-16, R5). O reconhecimento é o de `item_structure`.
     """
-    pattern = re.compile(rf"^(\s*){re.escape(field)}\s*:\s*(.*)$", re.IGNORECASE)
-    values: list[str] = []
-    i = 0
-    while i < len(body_lines):
-        line = body_lines[i].rstrip("\r\n")
-        m = pattern.match(line)
-        if not m:
-            i += 1
-            continue
-        indent = len(m.group(1))
-        parts = [m.group(2).strip()] if m.group(2).strip() else []
-        i += 1
-        while i < len(body_lines):
-            nxt = body_lines[i].rstrip("\r\n")
-            if not nxt.strip():
-                break
-            if len(nxt) - len(nxt.lstrip()) <= indent:
-                break
-            parts.append(nxt.strip())
-            i += 1
-        value = " ".join(parts).strip()
-        if value:
-            values.append(value)
-    return values
+    from synesis_coder import item_structure
+
+    return item_structure.values(body_lines, field)
 
 
 def _field_value(body_lines: list[str], field: str) -> Optional[str]:

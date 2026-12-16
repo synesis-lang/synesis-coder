@@ -33,9 +33,22 @@ from typing import Iterable
 
 from synesis.ast.nodes import FieldType
 
+from synesis_coder import item_structure
+
 _log = logging.getLogger(__name__)
 
-_FIELD_LINE = re.compile(r"^\s*([A-Za-z_][\w]*)\s*:\s*(.+?)\s*$")
+_ITEM_START = re.compile(r"^\s*ITEM\s+@")
+_ITEM_END = re.compile(r"^\s*END\s+ITEM\b")
+
+
+def _item_body(block: str) -> list[str]:
+    """As linhas de campo de um bloco ITEM, sem a linha `ITEM @x` nem o `END ITEM`."""
+    return [
+        line for line in block.splitlines(keepends=True)
+        if not _ITEM_START.match(line) and not _ITEM_END.match(line)
+    ]
+
+
 _ARROW = re.compile(r"\s*->\s*")
 
 
@@ -68,14 +81,14 @@ def concepts_from_item_blocks(blocks: Iterable[str], item_fields: dict) -> Count
     total: Counter = Counter()
     for block in blocks:
         seen: set[str] = set()
-        for line in str(block).splitlines():
-            m = _FIELD_LINE.match(line)
-            if not m:
+        # Só as ocorrências REAIS de campo (`item_structure`): uma linha recuada que parece
+        # `conceitos: x` dentro de um TEXT ou de uma citação é texto, não um conceito (revisão de
+        # 2026-12-16). O valor lido é o da primeira linha, como sempre foi.
+        for occurrence in item_structure.field_occurrences(_item_body(str(block))):
+            spec = fields.get(occurrence.name.lower())
+            value = occurrence.first_value
+            if spec is None or not value:
                 continue
-            spec = fields.get(m.group(1).lower())
-            if spec is None:
-                continue
-            value = m.group(2)
             if spec.type == FieldType.CHAIN:
                 seen.update(_chain_concepts(value, bool(getattr(spec, "relations", None))))
             else:
@@ -89,7 +102,8 @@ def with_concepts(code_index: dict, new: Counter) -> dict:
     stats = dict((code_index or {}).get("stats") or {})
     for concept, n in new.items():
         stats[concept] = stats.get(concept, 0) + n
-    return {"codes": sorted(stats), "stats": stats, "empty": not stats}
+    # Chaves extras (ex.: "alternatives", os sinônimos do vocabulário) seguem na nova versão.
+    return {**(code_index or {}), "codes": sorted(stats), "stats": stats, "empty": not stats}
 
 
 def refresh_every(concurrent: int) -> int:

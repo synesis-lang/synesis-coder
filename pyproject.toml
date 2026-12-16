@@ -1,6 +1,6 @@
 [project]
 name = "synesis-coder"
-version = "0.16.1"
+version = "0.17.0"
 description = "Method-guided AI extraction for Synesis: a project template becomes instructions for any model, and the compiler checks the output"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -29,7 +29,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "synesis>=0.17.0",
+    "synesis>=0.18.0",
     "anthropic>=0.77.1",
     "openai>=1.0",
     "click>=8.0",

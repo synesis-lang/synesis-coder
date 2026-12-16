@@ -20,6 +20,15 @@ from typing import List, Optional
 from synesis.ast.nodes import FieldSpec, FieldType
 
 from synesis_coder import codebook
+from synesis_coder.synonym_reuse import alternatives_suffix
+
+# Contrato dos prompts do CAMINHO JSON. O esquema exige TODA chave (o cliente envia `strict: True`;
+# o campo OPCIONAL fica `nullable`), e o montador descarta `None`. Mandar "omitir" o campo contradiz
+# o esquema: o modelo, sem como cumprir, preenche. Os prompts de TEXTO livre (sem esquema) seguem
+# dizendo para omitir, que ali é a instrução certa.
+_JSON_OPTIONAL_LINE = (
+    "- For an OPTIONAL field you have no content for, return null; include all REQUIRED fields"
+)
 
 # ---------------------------------------------------------------------------
 # Ponto de entrada público
@@ -244,8 +253,8 @@ def _build_values_system_prompt(ctx: dict, scope: str) -> str:
             "- Return ONLY a JSON object that conforms to the provided schema\n"
             "- The JSON is a flat object holding the SOURCE field VALUES\n"
             "- Provide values only — do NOT write Synesis block keywords, field names "
-            "with colons, or indentation. The system assembles the block.\n"
-            "- Omit OPTIONAL fields you have no content for; include all REQUIRED fields"
+            "with colons, or indentation. The system assembles the block.\n" +
+            _JSON_OPTIONAL_LINE
         )
     else:
         parts.append(
@@ -259,8 +268,8 @@ def _build_values_system_prompt(ctx: dict, scope: str) -> str:
             "- Provide values only — do NOT write Synesis block keywords, field names with "
             "colons, indentation, or chain arrows. The system assembles the block.\n"
             "- For CHAIN fields, return a list of hops; each hop is "
-            "{\"source\": concept, \"relation\": one allowed relation, \"target\": concept}\n"
-            "- Omit OPTIONAL fields you have no content for; include all REQUIRED fields"
+            "{\"source\": concept, \"relation\": one allowed relation, \"target\": concept}\n" +
+            _JSON_OPTIONAL_LINE
             + _bundle_contract(ctx)
         )
 
@@ -544,7 +553,9 @@ def _build_code_index_section(code_index: dict, framing: str = "extraction") -> 
     if code_index.get("empty", True):
         return ""
 
-    codes = code_index["codes"]
+    # Com sinônimos declarados no vocabulário (K6), cada conceito leva os seus: o
+    # modelo reusa o preferido em vez de criar um nome que já é sinônimo dele.
+    codes = [c + alternatives_suffix(code_index, c) for c in code_index["codes"]]
     # Agrupar em linhas de 10 para legibilidade
     groups = [codes[i : i + 10] for i in range(0, len(codes), 10)]
     code_lines = "\n".join("  " + ", ".join(g) for g in groups)
@@ -815,8 +826,8 @@ def _build_abstract_values_system_prompt(ctx: dict) -> str:
         "- Provide values only — do NOT write Synesis block keywords, field names "
         "with colons, indentation, or chain arrows. The system assembles the blocks.\n"
         "- For CHAIN fields, return a list of hops; each hop is "
-        "{\"source\": concept, \"relation\": one allowed relation, \"target\": concept}\n"
-        "- Omit OPTIONAL fields you have no content for; include all REQUIRED fields"
+        "{\"source\": concept, \"relation\": one allowed relation, \"target\": concept}\n" +
+        _JSON_OPTIONAL_LINE
         + _bundle_contract(ctx)
     )
 
@@ -1064,8 +1075,8 @@ def _build_ontology_values_system_prompt(ctx: dict) -> str:
         "- Return ONLY a JSON object with the ONTOLOGY field values\n"
         "- Provide values only — do NOT write Synesis block keywords "
         "(ONTOLOGY, END ONTOLOGY, ITEM, TYPE), field names with colons, or "
-        "indentation. The system assembles the block.\n"
-        "- Omit OPTIONAL fields you have no content for; include all REQUIRED fields"
+        "indentation. The system assembles the block.\n" +
+        _JSON_OPTIONAL_LINE
     )
 
     lang = ctx.get("output_language")

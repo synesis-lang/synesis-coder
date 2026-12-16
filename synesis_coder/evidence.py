@@ -16,10 +16,10 @@ from __future__ import annotations
 import re
 from typing import Optional
 
+from synesis_coder import item_structure
+
 # O trecho do ITEM está nos campos QUOTATION do template — o nome varia por
 # projeto (`text`, `citation`, `trecho`...). O padrão é montado por campo.
-_QUOTE_VALUE = r"^\s*{name}\s*:\s*(.+?)(?=\n\s*[a-zA-Z_]+\s*:|\n\s*END ITEM|\Z)"
-
 # Regex simples para extrair abstract de BibTeX
 _BIB_ABSTRACT_RE = re.compile(
     r"abstract\s*=\s*\{((?:[^{}]|\{[^{}]*\})*)\}",
@@ -43,12 +43,20 @@ def quotation_fields(ctx: Optional[dict]) -> list[str]:
 
 
 def item_quotation(item_block: str, ctx: Optional[dict] = None) -> str:
-    """Extrai o trecho do ITEM: o primeiro campo QUOTATION preenchido (pelo tipo)."""
+    """Extrai o trecho do ITEM: o primeiro campo QUOTATION preenchido (pelo tipo).
+
+    Só conta uma ocorrência REAL do campo (`item_structure`): o texto de uma nota que contenha
+    uma linha `trecho: ...` recuada não é a citação, e uma continuação da citação que pareça
+    `palavra: x` não a encerra (revisão externa de 2026-12-16).
+    """
+    body = [
+        line for line in item_block.splitlines(keepends=True)
+        if not re.match(r"^\s*ITEM\s+@", line) and not re.match(r"^\s*END\s+ITEM\b", line)
+    ]
     for name in quotation_fields(ctx):
-        m = re.search(_QUOTE_VALUE.format(name=re.escape(name)), item_block,
-                      re.MULTILINE | re.DOTALL | re.IGNORECASE)
-        if m and m.group(1).strip():
-            return m.group(1).strip()
+        found = item_structure.values(body, name)
+        if found:
+            return found[0].strip()
     return ""
 
 

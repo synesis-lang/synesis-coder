@@ -847,11 +847,14 @@ def item(project, bibref, text, output_format, model, thinking_budget,
               help="Critic divergence at or above which a suspect ITEM is repaired.")
 @click.option("--verify-rounds", "verify_rounds", default=2, type=click.IntRange(0, 5), show_default=True,
               help="Repair rounds per suspect ITEM.")
+@click.option("--phase", "phase_name", default=None, metavar="NAME",
+              help="Extract only the fields of this PHASE ANNOTATIONS (one without INPUT) and "
+                   "validate up to it; the fields of later phases are left for those phases.")
 @_batch_exit
 def abstract(project, bib_path, output_dir, concurrent, batch_size, per_reference,
              output_format, model, thinking_budget, language, max_tokens, temperature,
              debug, prompt_only, overwrite, backup, cooldown, resume, split_every,
-             verify, verify_threshold, verify_rounds):
+             verify, verify_threshold, verify_rounds, phase_name):
     """Process a .bib corpus in batch, generating Synesis annotations (SOURCE + ITEMs)."""
     concurrent = get_concurrent(5, concurrent)
     from synesis_coder.modes.abstract_mode import process_abstract
@@ -880,7 +883,8 @@ def abstract(project, bib_path, output_dir, concurrent, batch_size, per_referenc
                                   overwrite=overwrite, backup=backup,
                                   cooldown=cooldown, resume=resume,
                                   split_every=split_every, verify=verify,
-                                  verify_threshold=verify_threshold, verify_rounds=verify_rounds)
+                                  verify_threshold=verify_threshold, verify_rounds=verify_rounds,
+                                  phase=phase_name)
         if prompt_only:
             # --output-dir é uma PASTA neste modo; o dump é um arquivo dentro dela.
             dest = (output_dir / f"{project.stem}_abstract_prompt.md") if output_dir else None
@@ -978,10 +982,13 @@ def dataset(project, output_dir, concurrent, single_file, dataset_glob, model, l
 @click.option("--prompt-only", "prompt_only", is_flag=True, default=False,
               help="Write the assembled prompt as Markdown and exit. No LLM call. "
                    "Destination: --output, or <project>_document_prompt.md.")
+@click.option("--phase", "phase_name", default=None, metavar="NAME",
+              help="Extract only the fields of this PHASE ANNOTATIONS (one without INPUT) and "
+                   "validate up to it; the fields of later phases are left for those phases.")
 @_batch_exit
 def document(project, bibref, input_path, output_path, chunk_size, overlap,
              concurrent, output_format, model, thinking_budget, language,
-             max_tokens, temperature, debug, overwrite, backup, prompt_only):
+             max_tokens, temperature, debug, overwrite, backup, prompt_only, phase_name):
     """Process a long document (.txt/.md) with chunking, generating a .syn annotation file."""
     concurrent = get_concurrent(3, concurrent)
     from synesis_coder.modes.document_mode import process_document
@@ -1005,7 +1012,7 @@ def document(project, bibref, input_path, output_path, chunk_size, overlap,
                                   concurrent=concurrent, model=model,
                                   format=output_format, debug=debug,
                                   overwrite=overwrite, backup=backup,
-                                  prompt_only=prompt_only)
+                                  prompt_only=prompt_only, phase=phase_name)
         if prompt_only:
             _emit_prompt(result, project, "document", output_path)
         else:

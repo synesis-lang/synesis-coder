@@ -16,6 +16,11 @@ from typing import TYPE_CHECKING, Awaitable, Callable, List, Optional, Tuple
 import synesis
 
 from synesis_coder.project_loader import bibliography_kwargs
+from synesis_coder.quotation_check import (
+    QuotationCheck,
+    quotation_diagnostics,
+    quotation_problems,
+)
 
 if TYPE_CHECKING:
     from synesis_coder.debug_log import DebugRecorder
@@ -31,6 +36,15 @@ _FIX_REJECTED_MSG = (
     "(truncation). Keeping the previous version and moving on to the next "
     "attempt."
 )
+
+
+def until_kwargs(ctx: dict) -> dict:
+    """`until_phase` para `synesis.load()` quando o contexto é de uma fase (SEP-0003).
+
+    Só entra quando definido: um compilador anterior à opção não a conhece.
+    """
+    phase = ctx.get("until_phase")
+    return {"until_phase": phase} if phase else {}
 
 
 def _gen_kw(generation_messages: Optional[List[dict]]) -> dict:
@@ -234,8 +248,13 @@ def validate_and_fix(
     scope: str = "item",
     json_fix: Optional[JsonFix] = None,
     generation_messages: Optional[List[dict]] = None,
+    quotation_check: Optional[QuotationCheck] = None,
 ) -> Tuple[str, bool]:
     """Valida output via synesis.load(). Se inválido, solicita correção ao LLM.
+
+    Com `quotation_check`, o trecho de cada ITEM também é conferido com a fonte
+    dentro do laço (ver `quotation_check`): um trecho que não está na fonte, ou que
+    termina num título dela, vira pedido de correção como qualquer erro.
 
     Com `json_fix` (ver `make_json_fix`), cada correção é pedida primeiro pelo
     caminho JSON, com o schema da geração; o texto livre fica de reserva.
@@ -275,6 +294,7 @@ def validate_and_fix(
                 annotation_contents={annotation_key: output},
                 **bibliography_kwargs(ctx),
                 dataset_index=ctx.get("dataset_index"),
+                **until_kwargs(ctx),
             )
         except Exception as exc:
             last_errors = f"Parse error: {exc}"
@@ -299,25 +319,33 @@ def validate_and_fix(
 
         # Considerar válido se não há erros estruturais (ignorando OrphanItem,
         # que é esperado ao validar um ITEM isolado sem o .syn completo do projeto).
-        if not _has_structural_errors(result):
+        structural = _has_structural_errors(result)
+        problems = [] if structural else quotation_problems(output, quotation_check)
+        if not structural and not problems:
             return output, True
 
-        # Falhou — diagnóstico completo (com avisos) para o registro de falha
-        last_errors = result.get_diagnostics()
+        if structural:
+            # Falhou — diagnóstico completo (com avisos) para o registro de falha
+            last_errors = result.get_diagnostics()
 
-        # E001 não é corrigível pelo modelo: a chave é dada, não gerada.
-        if _unfixable_bibref_errors(result):
-            return _failure_output(output, last_errors, max_tries, bibref=True), False
+            # E001 não é corrigível pelo modelo: a chave é dada, não gerada.
+            if _unfixable_bibref_errors(result):
+                return _failure_output(output, last_errors, max_tries, bibref=True), False
+
+            # Só ERROS vão ao modelo
+            diagnostics = _fix_diagnostics(result)
+        else:
+            # Compila, mas o trecho não confere com a fonte
+            last_errors = diagnostics = quotation_diagnostics(problems)
 
         # Última tentativa esgotada
         if attempt >= max_tries:
             break
 
-        # Solicitar correção com temperature escalada — só ERROS vão ao modelo
+        # Solicitar correção com temperature escalada
         temperature = CORRECTION_TEMPERATURES[
             min(attempt, len(CORRECTION_TEMPERATURES) - 1)
         ]
-        diagnostics = _fix_diagnostics(result)
         candidate = _run_json_fix(json_fix, output, diagnostics, temperature)
         if candidate is None:
             raw = _strip_markdown_fences(
@@ -346,8 +374,12 @@ async def validate_and_fix_async(
     scope: str = "abstract",
     json_fix: Optional[JsonFixAsync] = None,
     generation_messages: Optional[List[dict]] = None,
+    quotation_check: Optional[QuotationCheck] = None,
 ) -> Tuple[str, bool]:
     """Versão assíncrona de validate_and_fix() para modos de lote.
+
+    Com `quotation_check`, o trecho de cada ITEM também é conferido com a fonte
+    dentro do laço, como em `validate_and_fix`.
 
     Valida SOURCE + ITEM blocks via synesis.load(). Se inválido,
     solicita correção ao LLM — pelo caminho JSON quando o modo passa `json_fix`
@@ -382,6 +414,7 @@ async def validate_and_fix_async(
                 annotation_contents={annotation_key: output},
                 **bibliography_kwargs(ctx),
                 dataset_index=ctx.get("dataset_index"),
+                **until_kwargs(ctx),
             )
         except Exception as exc:
             last_errors = f"Parse error: {exc}"
@@ -409,7 +442,9 @@ async def validate_and_fix_async(
                 _log.warning(_FIX_REJECTED_MSG)
             continue
 
-        if not _has_structural_errors(result):
+        structural = _has_structural_errors(result)
+        problems = [] if structural else quotation_problems(output, quotation_check)
+        if not structural and not problems:
             if recorder is not None:
                 recorder.record_validation(
                     attempt=attempt, submitted=output, success=True,
@@ -417,27 +452,37 @@ async def validate_and_fix_async(
                 )
             return output, True
 
-        last_errors = result.get_diagnostics()
-        if recorder is not None:
-            from synesis_coder.debug_log import translate_diagnostics
-            recorder.record_validation(
-                attempt=attempt, submitted=output, success=False,
-                diagnostics=translate_diagnostics(result), raw_diagnostic=last_errors,
-                context=context,
-            )
+        if structural:
+            last_errors = result.get_diagnostics()
+            if recorder is not None:
+                from synesis_coder.debug_log import translate_diagnostics
+                recorder.record_validation(
+                    attempt=attempt, submitted=output, success=False,
+                    diagnostics=translate_diagnostics(result), raw_diagnostic=last_errors,
+                    context=context,
+                )
 
-        # E001 não é corrigível pelo modelo: a chave é dada, não gerada.
-        if _unfixable_bibref_errors(result):
-            return _failure_output(output, last_errors, max_tries, bibref=True), False
+            # E001 não é corrigível pelo modelo: a chave é dada, não gerada.
+            if _unfixable_bibref_errors(result):
+                return _failure_output(output, last_errors, max_tries, bibref=True), False
+
+            # Só ERROS vão ao modelo de correção (ver _fix_diagnostics)
+            diagnostics = _fix_diagnostics(result)
+        else:
+            # Compila, mas o trecho não confere com a fonte
+            last_errors = diagnostics = quotation_diagnostics(problems)
+            if recorder is not None:
+                recorder.record_validation(
+                    attempt=attempt, submitted=output, success=False,
+                    diagnostics=[], raw_diagnostic=last_errors, context=context,
+                )
 
         if attempt >= max_tries:
             break
 
-        # Só ERROS vão ao modelo de correção (ver _fix_diagnostics)
         temperature = CORRECTION_TEMPERATURES[
             min(attempt, len(CORRECTION_TEMPERATURES) - 1)
         ]
-        diagnostics = _fix_diagnostics(result)
         candidate = await _run_json_fix_async(json_fix, output, diagnostics, temperature)
         if candidate is None:
             raw = _strip_markdown_fences(
@@ -452,6 +497,61 @@ async def validate_and_fix_async(
             _log.warning(_FIX_REJECTED_MSG)
 
     return _failure_output(output, last_errors, max_tries), False
+
+
+def split_valid_items(
+    item_blocks: List[str],
+    ctx: dict,
+    annotation_key: str = "output.syn",
+    quotation_check: Optional[QuotationCheck] = None,
+) -> Tuple[List[str], List[str]]:
+    """Separa os ITEMs válidos dos inválidos de um bloco que não validou (K4).
+
+    Esgotadas as correções, um ITEM inválido derrubava o bloco inteiro: os ITEMs
+    corretos iam para o `.rejected` junto com ele. Aqui cada ITEM é validado SOZINHO,
+    com as mesmas regras do laço (compilador e, se houver, conferência do trecho);
+    os válidos seguem, só os inválidos ficam de fora.
+
+    Os sobreviventes são validados de novo juntos, para não aceitar ITEMs que só eram
+    válidos por causa de um removido. Se o conjunto não validar, nada é aceito: o
+    comportamento antigo (o bloco inteiro fica de fora) é o limite seguro.
+
+    Sem chamada ao modelo. Não decide nada sobre erro de SOURCE ou de projeto: um erro
+    que atinge todos os ITEMs (ex.: um campo obrigatório que o template exige e nenhum
+    ITEM traz) deixa todos de fora.
+
+    Returns:
+        (válidos, descartados), na ordem original.
+    """
+    stem = annotation_key[:-4] if annotation_key.endswith(".syn") else annotation_key
+
+    def is_valid(text: str, key: str) -> bool:
+        try:
+            result = synesis.load(
+                project_content=ctx["project_content"],
+                template_content=ctx["template_content"],
+                annotation_contents={key: text},
+                **bibliography_kwargs(ctx),
+                dataset_index=ctx.get("dataset_index"),
+                **until_kwargs(ctx),
+            )
+        except Exception:
+            return False
+        if _has_structural_errors(result):
+            return False
+        return not quotation_problems(text, quotation_check)
+
+    kept: List[str] = []
+    dropped: List[str] = []
+    for index, block in enumerate(item_blocks):
+        if is_valid(block, f"{stem}_item{index}.syn"):
+            kept.append(block)
+        else:
+            dropped.append(block)
+
+    if kept and not is_valid("\n\n".join(kept), f"{stem}_kept.syn"):
+        return [], list(item_blocks)
+    return kept, dropped
 
 
 def _fix_diagnostics(result) -> str:

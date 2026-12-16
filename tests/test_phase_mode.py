@@ -159,9 +159,10 @@ class TestPlan:
         with pytest.raises(ValueError, match="SYNESIS_E136"):
             Model(fail=True).run(synp)
 
-    def test_annotations_phase_is_not_run_yet(self, tmp_path):
+    def test_annotation_extraction_phase_points_to_the_extraction_modes(self, tmp_path):
+        """SEP-0003: a PHASE ANNOTATIONS sem INPUT extrai de fontes e roda por document/abstract --phase."""
         synp = _project(tmp_path, PHASES + "\nPHASE ANNOTATIONS extracao\n    FIELDS trecho, codigo\nEND PHASE\n")
-        with pytest.raises(ValueError, match="B6"):
+        with pytest.raises(ValueError, match="extracts from sources.*--phase extracao"):
             Model(fail=True).run(synp, "extracao")
 
     def test_code_field_without_role_is_not_descriptive(self, tmp_path):

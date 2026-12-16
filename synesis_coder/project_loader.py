@@ -96,6 +96,7 @@ def load_project(
     load_ontology: bool = False,
     tolerate_annotation_errors: bool = False,
     dataset_glob_override: Optional[str] = None,
+    until_phase: Optional[str] = None,
 ) -> dict:
     """Carrega o projeto via synesis.load() e retorna contexto completo.
 
@@ -115,6 +116,9 @@ def load_project(
             a um único arquivo TOML em teste pontual) sem editar o projeto no
             disco. Resolvido relativo ao mesmo `base_dir` do .synp. Ignorado
             quando o projeto não declara `INCLUDE DATASET`.
+        until_phase: Nome de uma PHASE (SEP-0003): campos REQUIRED de fases declaradas
+            depois dela ficam pendentes em vez de erro, para carregar um projeto que
+            está entre duas fases. Vai também para `ctx["until_phase"]`.
 
     Returns:
         dict com chaves:
@@ -228,6 +232,8 @@ def load_project(
         **({"bibliography_contents": {}} if bib_declared_empty else _bibliography_kwargs(bib_contents)),
         project_filename=project_path.name,
         template_filename=template_path.name,
+        # SEP-0003: REQUIRED de fases depois desta nao e erro (projeto entre fases).
+        **({"until_phase": until_phase} if until_phase else {}),
     )
 
     if not result.success and result.has_errors():
@@ -326,7 +332,7 @@ def load_project(
         linked.project.description if linked else None, project_questions
     )
 
-    return {
+    ctx = {
         "result": result,
         "field_specs": field_specs,
         "source_fields": source_fields,
@@ -355,9 +361,21 @@ def load_project(
         "bib_contents": bib_contents,  # {rótulo: conteúdo} de cada .bib
         "dataset_index": dataset_index,  # registros TOML (ON DATASET); None se ausente
         "annotation_contents": annotation_contents,  # para validação de ITEMs isolados
+        # Texto cru dos .syno (sem compilar a ontologia): o vocabulário e os sinônimos.
+        "ontology_texts": dict(_all_ontology),
         "project_path": project_path,
         "output_language": os.environ.get("SYNESIS_CODER_LANGUAGE", "").strip() or None,
+        "until_phase": until_phase,
     }
+
+    # Sinônimos do vocabulário (K6): aparecem na lista de conceitos e resolvem a troca.
+    from synesis_coder.synonym_reuse import build_synonym_map
+
+    synonym_map = build_synonym_map(ctx)
+    if synonym_map is not None:
+        ctx["synonym_map"] = synonym_map
+        ctx["code_index"]["alternatives"] = synonym_map.alternatives
+    return ctx
 
 
 def assert_bibref_known(ctx: dict, bibref: str) -> None:

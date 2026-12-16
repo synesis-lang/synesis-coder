@@ -79,6 +79,24 @@ ALGORITHM = ALGORITHMS[DESCRIPTIVE]
 # ---------------------------------------------------------------------------
 
 
+def _annotation_hint(phase: PhaseNode) -> str:
+    """Como rodar uma PHASE ANNOTATIONS (SEP-0003): a unidade vem do INPUT."""
+    if phase.fields("INPUT"):
+        return f"enrichment of existing ITEMs: synesis-coder phase <project> {phase.name}"
+    return f"extraction from sources: synesis-coder document|abstract ... --phase {phase.name}"
+
+
+def _annotation_last_run(project_path: Path, phase: PhaseNode) -> str:
+    """Estado da última execução de uma fase de enriquecimento, do manifesto ao lado do .synp."""
+    from synesis_coder.annotation_manifest import AnnotationManifest
+
+    manifest = AnnotationManifest.load(mf.manifest_path(project_path, phase.name), phase.name)
+    if not manifest.units and not manifest.status:
+        return ""
+    counts = ", ".join(f"{n} {state}" for state, n in sorted(manifest.counts().items()))
+    return f"{manifest.status} at {manifest.finished_at or manifest.started_at} ({counts or 'no units'})"
+
+
 def list_phases(project_path: Path) -> str:
     """Tabela das fases do projeto: escopo, campos, destino, conexão, estado."""
     plan = load_phase_plan(project_path)
@@ -103,7 +121,10 @@ def list_phases(project_path: Path) -> str:
         lines.append(f"    model   {conn['model']} ({conn['backend']}, {conn['source']} config; "
                      f"variables SYNESIS_CODER_PHASE_{phase.env_key}_*)")
         if phase.scope == "ANNOTATIONS":
-            lines.append("    (PHASE ANNOTATIONS is not run by the coder yet: stage B6)")
+            lines.append("    " + _annotation_hint(phase))
+            last = _annotation_last_run(plan.project_path, phase)
+            if last:
+                lines.append(f"    last    {last}")
         lines.append("")
     for diag in plan.errors + plan.warnings:
         kind = "error" if diag in plan.errors else "warning"
@@ -156,6 +177,14 @@ async def _run_phase_async(
     options: Optional[Dict[str, Any]],
 ) -> str:
     from synesis_coder.modes import synonym_mode, taxonomy_mode
+
+    if load_phase_plan(project_path).find(phase_name).scope == "ANNOTATIONS":
+        from synesis_coder.annotation_phase import run_annotation_phase
+
+        return await run_annotation_phase(
+            project_path, phase_name, dry_run=dry_run, overwrite=overwrite,
+            concurrent=concurrent, model=model, backup=backup, retry_rejected=retry_rejected,
+        )
 
     run = prepare(
         project_path, phase_name, algorithms=ALGORITHMS, output_path=output_path,

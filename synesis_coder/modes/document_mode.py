@@ -58,6 +58,7 @@ from synesis_coder.concept_index import (
     with_concepts,
 )
 from synesis_coder.debug_log import DebugRecorder, now_human
+from synesis_coder.excerpt_overlap import find_overlaps, summarize_overlaps
 from synesis_coder.llm_client import LLMClient
 from synesis_coder.progress import BatchProgress
 from synesis_coder.project_loader import assert_bibref_known, bibliography_kwargs, load_project
@@ -67,9 +68,11 @@ from synesis_coder.prompt_builder import (
     build_document_values_prompt,
     describe_field,
 )
+from synesis_coder.quotation_check import build_quotation_check
 from synesis_coder.run_state import RunReport, summary_line
 from synesis_coder.runtime_info import runtime_banner, warn_schema_fallbacks
 from synesis_coder.schema_builder import build_item_schema, build_source_schema
+from synesis_coder.synonym_reuse import swap_in_text
 from synesis_coder.synr_io import safe_write_output
 from synesis_coder.text_cleaner import clean_document
 from synesis_coder.validator import (
@@ -77,10 +80,25 @@ from synesis_coder.validator import (
     _has_structural_errors,
     _strip_markdown_fences,
     make_json_fix_async,
+    split_valid_items,
+    until_kwargs,
     validate_and_fix_async,
 )
 
 logger = logging.getLogger(__name__)
+
+
+class ChunkBlocks(list):
+    """ITEMs aceitos de um pedaço, com os que ficaram de fora (aceitação parcial).
+
+    É uma lista comum para quem só lê os ITEMs aceitos; `dropped` guarda os ITEMs
+    inválidos de um pedaço em que os outros foram aceitos (K4): vão para o `.rejected`.
+    """
+
+    def __init__(self, blocks=(), dropped=(), swaps=()):
+        super().__init__(blocks)
+        self.dropped: List[str] = list(dropped)
+        self.swaps: list = list(swaps)  # conceitos trocados pelo preferido (K6)
 
 # Tamanho padrão do chunk e overlap em caracteres
 # ~12000 chars ≈ 3000 tokens (margem conservadora para documentos longos)
@@ -821,6 +839,9 @@ async def _process_chunk(
                 lambda data: assemble_items(ctx, bibref, data),
                 context,
             )
+        # O trecho tambem e conferido com a fonte dentro do laco (K5): o pedaco e o
+        # texto que o modelo leu.
+        quotation_check = build_quotation_check(ctx, bibref, chunk)
         final_syn, success = await validate_and_fix_async(
             raw, ctx, llm_client, annotation_key=annotation_key,
             recorder=llm_client.recorder, context=context, scope="item",
@@ -828,6 +849,7 @@ async def _process_chunk(
             generation_messages=build_document_prompt(
                 ctx, bibref, chunk, chunk_index, total_chunks
             ),
+            quotation_check=quotation_check,
         )
 
         # Extrair apenas blocos ITEM
@@ -841,6 +863,33 @@ async def _process_chunk(
             for b in re.split(r"\n\n(?=ITEM\s+@)", extracted)
             if b.strip().startswith("ITEM")
         ]
+
+        # Esgotadas as correções, um ITEM inválido derrubava o pedaço inteiro e os
+        # ITEMs corretos iam junto para o .rejected (K4). Cada ITEM é validado
+        # sozinho: os válidos entram, só os inválidos ficam de fora.
+        dropped: List[str] = []
+        if not success and item_blocks:
+            kept, left_out = split_valid_items(
+                item_blocks, ctx, annotation_key, quotation_check
+            )
+            if kept:
+                logger.warning(
+                    "Chunk %d/%d of @%s: %d of %d ITEMs accepted; %d left out (see .rejected)",
+                    chunk_index + 1, total_chunks, bibref,
+                    len(kept), len(item_blocks), len(left_out),
+                )
+                item_blocks, dropped, success = kept, left_out, True
+
+        # Conceito novo que é sinônimo de um conceito do vocabulário volta ao preferido
+        # (K6); cada troca fica no log.
+        swaps: list = []
+        if success and item_blocks and ctx.get("synonym_map") is not None:
+            swapped: List[str] = []
+            for block in item_blocks:
+                new_block, block_swaps = swap_in_text(block, ctx)
+                swapped.append(new_block)
+                swaps.extend(block_swaps)
+            item_blocks = swapped
 
         # Pedaço sem ITEM: ausência declarada é uma conclusão; vazio sem motivo é
         # inconclusivo e conta como falha (antes, contava como pedaço válido).
@@ -876,7 +925,7 @@ async def _process_chunk(
             "Chunk %d/%d: %d ITEMs extracted (ok=%s)",
             chunk_index + 1, total_chunks, len(item_blocks), success,
         )
-        return chunk_index, item_blocks, success
+        return chunk_index, ChunkBlocks(item_blocks, dropped, swaps), success
 
 
 # ---------------------------------------------------------------------------
@@ -900,6 +949,7 @@ def process_document(
     prompt_only: bool = False,
     *,
     client: Optional[object] = None,
+    phase: Optional[str] = None,
 ) -> str:
     """Processa um documento longo, gerando anotações Synesis (.syn).
 
@@ -919,6 +969,8 @@ def process_document(
         backup: Se True, cria backup (.syn.bak) do output existente antes de gravar.
         client: Cliente de modelo a usar no lugar de `LLMClient(...)`, com a mesma
             interface (teste, registro de chamadas, handoff). None = padrão.
+        phase: Nome de uma `PHASE ANNOTATIONS` de extração (sem INPUT): gera só os
+            campos dessa fase e valida até ela (SEP-0003). None = todos os campos.
         prompt_only: Se True, retorna o prompt montado em Markdown e não chama
             o LLM (nenhum arquivo é escrito).
 
@@ -934,8 +986,13 @@ def process_document(
         text = clean_document(read_document(input_path))
         chunks = split_into_chunks(text, chunk_size=chunk_size, overlap=overlap)
         ctx = load_project(
-            project_path, load_annotations=True, tolerate_annotation_errors=True
+            project_path, load_annotations=True, tolerate_annotation_errors=True,
+            until_phase=phase,
         )
+        if phase:
+            from synesis_coder.annotation_phase import extraction_context
+
+            ctx = extraction_context(project_path, phase, ctx)
         return dump_prompt(
             ctx, mode="document", bibref=bibref,
             text=chunks[0] if chunks else "",
@@ -945,7 +1002,7 @@ def process_document(
         _process_document_async(
             project_path, bibref, input_path, output_path,
             chunk_size, overlap, concurrent, model, format, debug,
-            overwrite, backup, client=client,
+            overwrite, backup, client=client, phase=phase,
         )
     )
 
@@ -1020,6 +1077,9 @@ async def _process_chunks_versioned(
                 results_by_index[idx] = item_blocks
                 total_ok += 1
                 validos.extend(item_blocks)
+                left_out = getattr(item_blocks, "dropped", None)
+                if left_out and rejected is not None:
+                    rejected.setdefault(idx, []).extend(left_out)
             else:
                 total_fail += 1
                 if rejected is not None and item_blocks:
@@ -1051,6 +1111,7 @@ async def _process_document_async(
     overwrite: bool = False,
     backup: bool = False,
     client: Optional[object] = None,
+    phase: Optional[str] = None,
 ) -> str:
     """Implementação assíncrona do processamento de documento."""
 
@@ -1073,7 +1134,14 @@ async def _process_document_async(
 
     # 3. Carregar contexto do projeto — anotações pré-existentes inválidas são toleradas
     # porque este modo irá substituí-las; erros de template/bibref ainda abortam.
-    ctx = load_project(project_path, load_annotations=True, tolerate_annotation_errors=True)
+    ctx = load_project(
+        project_path, load_annotations=True, tolerate_annotation_errors=True, until_phase=phase,
+    )
+    if phase:
+        # Extração em fases (SEP-0003): só os campos desta fase, validados até ela.
+        from synesis_coder.annotation_phase import extraction_context
+
+        ctx = extraction_context(project_path, phase, ctx)
 
     # 3b. Pré-validar bibref (abort precoce — elimina E001 antes de gastar LLM)
     assert_bibref_known(ctx, bibref)
@@ -1082,7 +1150,13 @@ async def _process_document_async(
 
     # 4. Inicializar LLM client (com recorder de debug se solicitado)
     recorder = DebugRecorder() if debug else None
-    llm_client = client if client is not None else LLMClient(model=model, recorder=recorder)
+    if client is not None:
+        llm_client = client
+    else:
+        # Com --phase, o modelo e a conexão são os da fase (SYNESIS_CODER_PHASE_<NOME>_*).
+        from synesis_coder.annotation_phase import phase_client_kwargs
+
+        llm_client = LLMClient(**phase_client_kwargs(project_path, phase, model), recorder=recorder)
     runtime_banner(llm_client, format=format, concurrent=concurrent)
     report = RunReport.start(
         project_path, "document",
@@ -1156,6 +1230,14 @@ async def _process_document_async(
         "ITEMs after deduplication: %d", len(final_item_blocks)
     )
 
+    # K7: trechos que se sobrepõem na mesma fonte são avisados, nunca removidos.
+    overlap_note = summarize_overlaps(find_overlaps(
+        combined_items,
+        [name for name, spec in ctx.get("item_fields", {}).items() if spec.type.name == "QUOTATION"],
+    ))
+    if overlap_note:
+        logger.warning("%s", overlap_note)
+
     # 9. Montar output final: SOURCE + ITEMs
     final_output = source_block + "\n\n" + combined_items
 
@@ -1167,6 +1249,7 @@ async def _process_document_async(
             template_content=ctx["template_content"],
             annotation_contents={output_path.name: final_output},
             **bibliography_kwargs(ctx),
+            **until_kwargs(ctx),
         )
         has_errors = _has_structural_errors(validation)
         if has_errors:
@@ -1231,8 +1314,11 @@ async def _process_document_async(
         task = f"{bibref}#chunk{i + 1}"
         if i in results_by_index:
             n = len(results_by_index[i])
+            left_out = len(rejected_by_index.get(i, ()))
             report.record(task, structure="accepted", output=output_path, items=n,
-                          absence="declared by the model" if n == 0 else None)
+                          absence="declared by the model" if n == 0 else None,
+                          note=f"{left_out} invalid ITEM(s) kept out of the .syn (see .rejected)"
+                          if left_out else None)
         elif i in rejected_by_index:
             report.record(task, execution="failed", structure="rejected", output=rejected_path,
                           items=len(rejected_by_index[i]), note="ITEMs kept out of the .syn")
