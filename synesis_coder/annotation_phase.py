@@ -53,6 +53,7 @@ from synesis_coder.annotation_manifest import (
     unit_key,
 )
 from synesis_coder.evidence import normalize_for_match, quotation_fields
+from synesis_coder.item_structure import ITEM_END, ITEM_START
 from synesis_coder.synr_io import safe_write_output
 
 logger = logging.getLogger(__name__)
@@ -64,8 +65,6 @@ ENRICHMENT = "enrichment"
 # a seleção invalida as propostas guardadas).
 ALGORITHM = "enrich-2"
 
-_ITEM_START = re.compile(r"^ITEM\s+@(\S+)\s*$")
-_ITEM_END = re.compile(r"^END ITEM\s*$")
 _SOURCE_START = re.compile(r"^SOURCE\s+@(\S+)\s*$")
 _SOURCE_END = re.compile(r"^END SOURCE\s*$")
 
@@ -170,19 +169,19 @@ def inventory(files: Dict[str, Tuple[Path, str]], ctx: dict, phase_fields: List[
         lines = _split(text)
         i = 0
         while i < len(lines):
-            m = _ITEM_START.match(lines[i].rstrip("\r\n"))
+            m = ITEM_START.match(lines[i].rstrip("\r\n"))
             if not m:
                 i += 1
                 continue
             start, j = i, i + 1
-            while j < len(lines) and not _ITEM_END.match(lines[j].rstrip("\r\n")):
+            while j < len(lines) and not ITEM_END.match(lines[j].rstrip("\r\n")):
                 j += 1
             body = lines[start + 1:j]
             quoted: List[str] = []
             for name in quote_fields:
                 quoted.extend(_field_values(body, name))
             refs.append(ItemRef(
-                key=key, path=path, bibref=m.group(1), start=start, end=min(j, len(lines) - 1),
+                key=key, path=path, bibref=m.group("bibref"), start=start, end=min(j, len(lines) - 1),
                 lines=lines[start:j + 1], fingerprint=fingerprint(quoted),
                 present={f: bool(_field_values(body, f)) for f in phase_fields},
             ))
@@ -332,10 +331,10 @@ def _field_spans(lines: List[str]) -> List[Tuple[str, int, int]]:
 def generated_fields(assembled: str) -> List[FieldChunk]:
     """Toda ocorrência de campo do primeiro ITEM montado pelo `assemble_items`, em ordem."""
     lines = _split(assembled)
-    start = next((i for i, ln in enumerate(lines) if _ITEM_START.match(ln.rstrip("\r\n"))), None)
+    start = next((i for i, ln in enumerate(lines) if ITEM_START.match(ln)), None)
     if start is None:
         return []
-    end = next((i for i in range(start + 1, len(lines)) if _ITEM_END.match(lines[i].rstrip("\r\n"))), len(lines))
+    end = next((i for i in range(start + 1, len(lines)) if ITEM_END.match(lines[i].rstrip("\r\n"))), len(lines))
     body = lines[start + 1:end]
     return [(name, body[a:b]) for name, a, b in _field_spans(body)]
 
