@@ -24,6 +24,43 @@ import re
 from dataclasses import dataclass
 from typing import List, Optional
 
+# As linhas que abrem e fecham um ITEM: palavra-chave em qualquer caixa, com ou sem espaço antes do `@` ou
+# depois de `END`, comentário no fim e o rótulo (`ITEM @ref AS rótulo`, SEP-0004). O compilador aceita essas
+# grafias, e uma expressão mais estreita não avisa: o `anchor` pulava o ITEM e o `refine` apagava o seguinte.
+# Só na coluna 0: recuada, a mesma linha é texto de um campo (menos na primeira linha do arquivo, onde o
+# compilador a aceita e estas não a leem). O que vier depois do bibref não impede o reconhecimento: um
+# rótulo malformado quem acusa é o compilador.
+ITEM_START = re.compile(
+    r"^(?i:ITEM)[^\S\n]*@(?P<bibref>[^\s#]+)"
+    r"(?:[ \t]+(?i:AS)[ \t]+(?P<label>[A-Za-z0-9][A-Za-z0-9_-]*)(?=[\s#]|$))?",
+    re.MULTILINE,
+)
+ITEM_END = re.compile(r"^(?i:END[^\S\n]*ITEM)[^\S\n]*(?:#.*)?$", re.MULTILINE)
+
+# Todo `AS` escrito logo depois do bibref, cada um com a palavra que o segue, malformada ou não.
+_WRITTEN_LABELS = re.compile(
+    r"^(?P<opening>(?i:ITEM)[^\S\n]*@[^\s#]+)(?:[ \t]+(?i:AS)(?:[ \t]+[^\s#]+)?(?=[\s#]|$))+", re.MULTILINE)
+
+
+def item_label(block: str) -> Optional[str]:
+    """O rótulo do primeiro ITEM do texto, como escrito, ou None se ele não tem."""
+    m = ITEM_START.search(block)
+    return m.group("label") if m else None
+
+
+def with_item_label(text: str, label: Optional[str]) -> str:
+    """O texto que o modelo escreveu, com o rótulo do ITEM original (`label`) e nenhum outro.
+
+    O rótulo é da pessoa: o modelo não cria um (`label=None` tira os que ele escreveu, mesmo mais de
+    um na linha) nem apaga o que existe. Se o modelo devolveu mais de um ITEM no lugar de um, só o
+    primeiro leva o rótulo, porque o mesmo rótulo em dois ITEMs da fonte é erro (E180).
+    """
+    text = _WRITTEN_LABELS.sub(r"\g<opening>", text)
+    if label is None:
+        return text
+    return ITEM_START.sub(lambda m: f"{m.group(0)} AS {label}", text, count=1)
+
+
 # `nome:` com ou sem valor depois. O nome não começa por `#` (comentário) nem por `:`.
 _FIELD = re.compile(r"^(?P<indent>[ \t]*)(?P<name>[^\s:#][^:]*?)[ \t]*:(?P<rest>.*)$")
 

@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **ITEM labels (`ITEM @ref AS label`, SEP-0004) are recognised and kept.** Until now the coder skipped an ITEM
+  with a label, with no warning: `anchor` did not check its quotation (an invented one passed as "Verified"),
+  `phase` did not fill it, and `abstract --resume` took a source annotated only with labelled ITEMs for
+  unfinished and coded it again (with `--per-reference`, over the existing file). `refine` rewrote the ITEM
+  without its label. Now these commands read a labelled ITEM as they read one without a label, and `refine`
+  keeps the label. The coder does not create labels: one written by the model is removed. To compile, a label
+  needs a `synesis` version that accepts `AS`.
+
+### Fixed
+
+- **`anchor`, `phase`, `critique`, `refine`, `incorporate`, `normalize` and `abstract --resume` read more
+  spellings of the lines that open and close an ITEM**, with or without a label: keyword in any case, no space
+  before `@` (`ITEM@ref`) or after `END` (`ENDITEM`), and a comment at the end of the line. The compiler already
+  accepted them. Until now, with no warning:
+  - `anchor` and `phase` skipped the ITEM, or read it and the next one as a single ITEM (`anchor` then checked
+    the quotation of the second against the source of the first);
+  - `refine` deleted the ITEM after one closed with `END ITEM  # comment`, and any SOURCE between them;
+  - `abstract --resume` coded the source again (with `--per-reference`, over the existing file).
+
+  The concept cards of the prompt and what `--verify` measures in the existing annotations do not read these
+  spellings yet, except a comment after a space. For `item @ref` and `ITEM@ref`, `critique` sends the critic the whole abstract, without marking
+  the quotation in it. The lines of a SOURCE are read as before.
+
 ## [0.17.0] - 2026-12-15
 
 Requires `synesis>=0.18.0` (`--until-phase`, SEP-0003, and the corrected handling of values).
