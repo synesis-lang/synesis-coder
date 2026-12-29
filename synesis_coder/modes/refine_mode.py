@@ -38,8 +38,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from synesis_coder.anchor_check import count_items
 from synesis_coder.block_assembler import assemble_items
-from synesis_coder.item_structure import item_label, with_item_label
+from synesis_coder.item_structure import item_label, one_opening_per_line, with_item_label
 from synesis_coder.llm_client import LLMClient, get_critique_connection, get_critique_model
 from synesis_coder.modes.critique_mode import (
     _critique_tags,
@@ -238,7 +239,7 @@ async def _refine_single_item(
 
             # O rótulo do ITEM (`AS`) é da pessoa: volta à versão reescrita, sem o que o modelo
             # tenha posto no lugar. Antes da comparação, ou a perda dele contaria como progresso.
-            candidate = with_item_label(candidate, item_label(item_block))
+            candidate = with_item_label(one_opening_per_line(candidate), item_label(item_block))
 
             norm = _normalize_block(candidate)
             if norm in history:
@@ -273,6 +274,14 @@ async def _refine_single_item(
 
             best_block, best_score, current = candidate, cand_score, candidate
             current_tags = cand_tags
+
+        # Depois do laço, porque só aqui se sabe qual versão ficou: a dividida pode ter sido descartada.
+        label, kept = item_label(item_block), count_items(best_block)
+        if label and kept > 1 and best_block != item_block:
+            _log.warning(
+                "ITEM @%s AS %s: the new version has %d ITEMs in its place — only the first keeps the label",
+                bibref, label, kept,
+            )
 
         return RefineResult(
             bibref=bibref,

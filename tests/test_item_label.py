@@ -10,6 +10,7 @@ import asyncio
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
@@ -196,6 +197,15 @@ def test_no_label_is_left_when_the_model_writes_more_than_one(written, left):
     assert headers(item_structure.with_item_label(text.format(written), "q7k2")) == [f"ITEM @s1 AS q7k2{left}"]
 
 
+@pytest.mark.parametrize("closing, opening", [
+    ("END ITEM ", "ITEM @s1"), ("end item\t", "item@s1"), ("ENDITEM", "ITEM @s1"),
+    ("END ONTOLOGY ", "ITEM @s1"), ("end source  ", "item @s1")])
+def test_an_item_opened_on_the_closing_line_goes_to_its_own_line(closing, opening):
+    text = "ITEM @s1\n    trecho: a\n        END ITEM ITEM @s2 disse\n{}{}{}\n    trecho: b\nEND ITEM"
+    assert item_structure.one_opening_per_line(text.format(closing, "", opening)) == text.format(
+        closing.strip(), "\n\n", opening)  # a linha da citação fica como está
+
+
 # --- todo leitor vê os ITEMs com e sem rótulo ---------------------------------------------
 
 def _inventory(text, ctx):
@@ -257,7 +267,7 @@ FORMS = {
 
 # Os leitores que conferem ou reescrevem o arquivo de uma pessoa; os outros ficam com a grafia canônica.
 CHECK_OR_REWRITE = ["anchor: contagem", "anchor: citações", "fases: inventário", "synr", "critique e refine",
-                    "normalize"]
+                    "normalize", "trecho do ITEM"]
 
 
 def written_as(form: str, text: str) -> str:
@@ -446,10 +456,31 @@ def test_resume_does_not_code_again_a_source_before_another_spelling_of_source(t
     assert coded == [] and (out / "annotations.syn").read_text(encoding="utf-8") == text
 
 
+@pytest.mark.parametrize("closing", ["  END ITEM", "        END ITEM"])
 @pytest.mark.parametrize("label", ["", " AS q7k2"])
-def test_quotation_is_read_from_an_indented_item(ctx, label):
-    block = f"  ITEM @s2{label}\n    trecho: Farmers asked for more meetings.\n    codigo: reuniao\n  END ITEM\n"
+def test_quotation_is_read_from_an_indented_item(ctx, label, closing):
+    item = f"  ITEM @s2{label}\n    codigo: reuniao\n    trecho: Farmers asked for more meetings.\n{closing}\n"
+    block = f"\n# conferir\n{item}\n# fim\n"  # antes da abertura e depois do fechamento, não contam
     assert evidence.item_quotation(block, ctx) == "Farmers asked for more meetings."
+
+
+@pytest.mark.parametrize("line", ["item @s2 disse", "ITEM @s2 disse", "end item"])
+@pytest.mark.parametrize("opening, closing", [
+    ("ITEM @s1", "END ITEM"), ("item @s1", "end item"), ("ITEM@s1 AS q7k2", "ENDITEM  # fim")])
+def test_critic_receives_the_whole_quotation_marked(ctx, opening, closing, line):
+    # Só a primeira linha abre o ITEM e só a última o fecha: a do meio é texto da citação.
+    block = f"{opening}\n    trecho: Costs\n        {line}\n        rose.\n    codigo: custo\n{closing}\n"
+    ctx = {**ctx, "bib_content": f"@article{{s1,\n  abstract = {{Before. Costs {line} rose. After.}}\n}}\n"}
+    assert critique_mode._build_critique_source(block, "s1", ctx) == (
+        f"Before. <target>Costs {line} rose.</target> After.", True)
+
+
+def test_phase_refuses_two_items_with_the_same_quotation_even_with_different_labels(ctx):
+    text = "".join(f"ITEM @s1 AS {label}\n    trecho: Costs rose.\nEND ITEM\n\n" for label in ("um", "dois"))
+    phase = SimpleNamespace(fields={"FIELDS": ["codigo"], "INPUT": ["trecho"]}.get)
+    units, refused = ap.select_units(_inventory(text, ctx), phase)
+    assert units == [] and [r.ref.line for r in refused] == [1, 5]
+    assert all("its quotation matches more than one ITEM" in r.reason for r in refused)
 
 
 # --- modos que reescrevem um ITEM existente -------------------------------------------------
@@ -476,9 +507,20 @@ class FakeModel:
         return f"# $divergence: {0.9 if bad else 0.05}\n# $reason: none"
 
 
-def refine(block: str, ctx: dict, generator: FakeModel):
+class Scripted(FakeModel):
+    """Dá as respostas na ordem: as notas do crítico ou as versões do gerador."""
+
+    def __init__(self, *answers):
+        super().__init__()
+        self.answers = list(answers)
+
+    async def call_async(self, messages, **kwargs):
+        return self.answers.pop(0)
+
+
+def refine(block: str, ctx: dict, generator: FakeModel, critic: FakeModel | None = None):
     return asyncio.run(_refine_single_item(
-        block, "s1", ctx, FakeModel(), generator, asyncio.Semaphore(1),
+        block, "s1", ctx, critic or FakeModel(), generator, asyncio.Semaphore(1),
         suspicion_threshold=0.2, max_iter=2, thinking_budget=0))
 
 
@@ -512,6 +554,44 @@ def test_refine_does_not_take_a_lost_label_for_progress(ctx):
     result = refine(block, ctx, FakeModel(block.replace(" AS q7k2", "")))
     assert not result.improved and result.final_block == block
     assert len(result.trace) == 1  # parou sem pedir ao crítico outra nota para o mesmo ITEM
+
+
+LABELLED = "ITEM @s1 AS q7k2\n    trecho: Costs rose after the second year.\n    codigo: custo\nEND ITEM"
+ONE = NEW.format("")
+TWO = ONE + "\n\n" + ONE.replace("preco", "prazo")
+# `END ITEM ITEM @s1`. O primeiro é `ITEM@s1` porque, depois de um `ITEM @s1`, o validator descarta o segundo:
+# a versão que o refine mantém nem o tem.
+SAME_LINE = ONE.replace("ITEM ", "ITEM", 1) + " " + ONE.replace("preco", "prazo")
+AFTER_ONTOLOGY = SAME_LINE.replace("END ITEM ITEM", "END ITEM\nONTOLOGY x\nEND ONTOLOGY ITEM")
+
+
+@pytest.mark.parametrize("block, versions, scores, warned", [
+    (LABELLED, [TWO], ["0.9", "0.05"], True),
+    (LABELLED, [TWO, ONE], ["0.9", "0.5", "?"], True),
+    (LABELLED, [TWO, ONE], ["0.9", "0.5", "0.05"], False),
+    (LABELLED, [TWO], ["0.9", "0.9"], False),
+    (LABELLED, [TWO], ["0.9", "?"], False),
+    (LABELLED, [ONE], ["0.9", "0.05"], False),
+    (LABELLED.replace(" AS q7k2", ""), [TWO], ["0.9", "0.05"], False),
+    (LABELLED.replace("END ITEM", ONE), [], ["0.05"], False),
+    (LABELLED, [SAME_LINE], ["0.9", "0.05"], True),
+    (LABELLED, [AFTER_ONTOLOGY], ["0.9", "0.05"], True),
+    pytest.param(LABELLED, [SAME_LINE.replace("ITEM @s1", "ITEM @s1 AS inventado")], ["0.9", "0.05"], True,
+                 marks=needs_as),
+], ids=["dividida e mantida", "mantida, e a crítica da seguinte falha", "trocada por uma melhor",
+        "descartada pela nota", "descartada sem nota", "não dividida", "sem rótulo", "original sem END ITEM",
+        "dividida na mesma linha", "dividida na linha que fecha uma ONTOLOGY",
+        "dividida na mesma linha, com rótulo do modelo"])
+def test_refine_warns_when_the_version_it_keeps_splits_a_labelled_item(ctx, caplog, block, versions, scores, warned):
+    critic = Scripted(*(f"# $divergence: {score}\n# $reason: none" for score in scores))
+    generator = Scripted(*versions)
+    with caplog.at_level("WARNING", logger="synesis_coder.modes.refine_mode"):
+        result = refine(block, ctx, generator, critic)
+    assert not generator.answers and not critic.answers  # o laço foi até onde o caso descreve
+    assert [r.getMessage() for r in caplog.records if "in its place" in r.getMessage()] == [
+        "ITEM @s1 AS q7k2: the new version has 2 ITEMs in its place — only the first keeps the label"] * warned
+    if warned:
+        assert headers(result.final_block.replace("ITEM@", "ITEM @")) == ["ITEM @s1 AS q7k2", "ITEM @s1"]
 
 
 def test_incorporate_keeps_the_labels(tmp_path):

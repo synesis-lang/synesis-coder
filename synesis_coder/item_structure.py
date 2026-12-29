@@ -61,6 +61,18 @@ def with_item_label(text: str, label: Optional[str]) -> str:
     return ITEM_START.sub(lambda m: f"{m.group(0)} AS {label}", text, count=1)
 
 
+_ITEM_AFTER_END = re.compile(
+    r"^((?i:END[^\S\n]*(?:ITEM|SOURCE|ONTOLOGY)))[^\S\n]*(?=(?i:ITEM)[^\S\n]*@)", re.MULTILINE)
+
+
+def one_opening_per_line(text: str) -> str:
+    """O mesmo texto, sem ITEM aberto na linha que fecha outro bloco (`END ITEM ITEM @ref`).
+
+    O compilador aceita essa linha, mas `ITEM_START` não vê o ITEM que ela abre.
+    """
+    return _ITEM_AFTER_END.sub(r"\1\n\n", text)
+
+
 # `nome:` com ou sem valor depois. O nome não começa por `#` (comentário) nem por `:`.
 _FIELD = re.compile(r"^(?P<indent>[ \t]*)(?P<name>[^\s:#][^:]*?)[ \t]*:(?P<rest>.*)$")
 

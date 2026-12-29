@@ -48,11 +48,15 @@ def item_quotation(item_block: str, ctx: Optional[dict] = None) -> str:
     Só conta uma ocorrência REAL do campo (`item_structure`): o texto de uma nota que contenha
     uma linha `trecho: ...` recuada não é a citação, e uma continuação da citação que pareça
     `palavra: x` não a encerra (revisão externa de 2026-12-16).
+
+    Só a primeira linha do bloco o abre e só a última o fecha, mesmo recuadas; entre elas, uma linha
+    como `item @s2 disse` é texto da citação. Linhas vazias e comentários não contam.
     """
-    body = [
-        line for line in item_block.splitlines(keepends=True)
-        if not re.match(r"^\s*ITEM\s+@", line) and not re.match(r"^\s*END\s+ITEM\b", line)
-    ]
+    body = [line for line in item_block.splitlines() if line.strip() and not line.strip().startswith("#")]
+    if body and item_structure.ITEM_START.match(body[0].strip()):
+        del body[0]
+    if body and item_structure.ITEM_END.match(body[-1].strip()):
+        del body[-1]
     for name in quotation_fields(ctx):
         found = item_structure.values(body, name)
         if found:

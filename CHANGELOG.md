@@ -16,8 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `phase` did not fill it, and `abstract --resume` took a source annotated only with labelled ITEMs for
   unfinished and coded it again (with `--per-reference`, over the existing file). `refine` rewrote the ITEM
   without its label. Now these commands read a labelled ITEM as they read one without a label, and `refine`
-  keeps the label. The coder does not create labels: one written by the model is removed. To compile, a label
-  needs a `synesis` version that accepts `AS`.
+  keeps the label. If the version it keeps has more than one ITEM in place of a labelled one, only the first has
+  the label, and a warning in the log gives the source and the label. The coder does not create labels: one
+  written by the model is removed. To compile, a label needs a `synesis` version that accepts `AS`.
 
 ### Fixed
 
@@ -31,8 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `abstract --resume` coded the source again (with `--per-reference`, over the existing file).
 
   The concept cards of the prompt and what `--verify` measures in the existing annotations do not read these
-  spellings yet, except a comment after a space. For `item @ref` and `ITEM@ref`, `critique` sends the critic the whole abstract, without marking
-  the quotation in it. The lines of a SOURCE are read as before.
+  spellings yet, except a comment after a space. The lines of a SOURCE are read as before.
+- **`critique` keeps the lines of a quotation that look like the start or the end of an ITEM**, such as
+  `ITEM @ref said`. It dropped them, and marked only part of the quotation for the critic, or none of it.
 
 ## [0.17.0] - 2026-12-15
 
