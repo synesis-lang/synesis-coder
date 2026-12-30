@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`abstract --resume` only adds to the output files.** The text already in a file stays byte for byte, and the
+  new records go at the end. Until now the command rebuilt each file from the records it recognised. With no
+  warning, it lost what was above the first `SOURCE @ref` it recognised (an ONTOLOGY, an ITEM before its SOURCE,
+  a SOURCE written `source @ref`), a file with only comments, and what somebody saved in the file during the run.
+  With `--per-reference`, only a file that starts with `# $status: failed` is still replaced.
+- **`abstract --resume` does not code again a source that already has a SOURCE and an ITEM in the file**, in any
+  spelling the compiler accepts.
+
+**Check after `--resume --per-reference`:** a SOURCE that has no ITEM used to be replaced. Now it stays, and the
+model's SOURCE is added after it. The project does not compile until one of the two is deleted.
+
 ## [0.18.0] - 2026-12-30
 
 **Read first:** `anchor` now checks ITEMs that it used to skip (see Added and Fixed). A project where
