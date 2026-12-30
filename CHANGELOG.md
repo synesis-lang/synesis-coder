@@ -13,10 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - **`abstract --resume` only adds to the output files.** The text already in a file stays byte for byte, and the
   new records go at the end. Until now the command rebuilt each file from the records it recognised. With no
-  warning, it lost what was above the first `SOURCE @ref` it recognised (an ONTOLOGY, an ITEM before its SOURCE,
+  warning, it lost blocks above the first `SOURCE @ref` it recognised (an ONTOLOGY, an ITEM before its SOURCE,
   a SOURCE written `source @ref`), a file with only comments, and what somebody saved in the file during the run.
   With `--per-reference`, only a file that starts with `# $status: failed` is still replaced. Without `--resume`,
-  the single file and `--split-every` also keep what somebody saves in the file after the first batch.
+  the single file and `--split-every` also keep what somebody saves in a file after the first batch that writes to it.
 - **`abstract --resume` does not code again a source that already has a SOURCE and an ITEM in the file**, in any
   spelling the compiler accepts.
 
