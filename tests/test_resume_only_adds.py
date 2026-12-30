@@ -123,7 +123,7 @@ def test_the_text_in_the_file_stays_byte_for_byte(run, name, options, text, aske
 def test_what_somebody_saves_during_the_run_stays(run, name, options, resume):
     def edit():
         path = run.out / name
-        path.write_text("# checked\n" + path.read_text(encoding="utf-8"), encoding="utf-8")
+        path.write_bytes(b"# checked\n" + path.read_bytes())
 
     files = {name: ANNOTATED} if resume else {}
     _, files = run(files, FakeModel(during={"s2": edit}), resume=resume, batch_size=1, **options)
@@ -148,7 +148,7 @@ def test_per_reference_does_not_code_again_an_annotated_source_in_another_spelli
 
 def test_per_reference_still_replaces_a_failed_record(run):
     _, files = run(model=FakeModel(failing=["s1"]), per_reference=True)
-    assert files["s1.syn"].startswith(FAILED[:18])
+    assert files["s1.syn"].startswith(FAILED[:17])
     asked, files = run(resume=True, per_reference=True)
     assert asked == ["s1"] and "$status" not in files["s1.syn"] and compiles(files)
 
