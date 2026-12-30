@@ -106,3 +106,8 @@ def test_cli_source_dir_makes_it_verified(tmp_path: Path):
                                   "--source-dir", str(src), "--strict"])
     assert r.exit_code == 0, r.output
     assert "Verified." in r.output
+
+
+def test_cli_strict_help_gives_the_exit_code():
+    r = CliRunner().invoke(main, ["anchor", "--help"])
+    assert "Exit with code 3 unless" in " ".join(r.output.split())

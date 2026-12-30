@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-30
+
+**Read first:** `anchor` now checks ITEMs that it used to skip (see Added and Fixed). A project where
+`anchor --strict` exited with 0 can now exit with 3, because a quotation that was never checked is not in the source.
+
 ### Added
 
 - **ITEM labels (`ITEM @ref AS label`, SEP-0004) are recognised and kept.** Until now the coder skipped an ITEM
@@ -35,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   spellings yet, except a comment after a space. The lines of a SOURCE are read as before.
 - **`critique` keeps the lines of a quotation that look like the start or the end of an ITEM**, such as
   `ITEM @ref said`. It dropped them, and marked only part of the quotation for the critic, or none of it.
+- **The help of `anchor --strict` gives the right exit code.** It said 1; the command exits with 3.
 
 ## [0.17.0] - 2026-12-15
 
