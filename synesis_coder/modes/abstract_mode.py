@@ -317,7 +317,9 @@ def resolve_output_mode(per_reference: bool, split_every: Optional[int]) -> str:
 # realmente gravado. O .syn escrito É o registro.
 
 _SOURCE_LINE = re.compile(r"^SOURCE\s+@(\S+)\s*$", re.MULTILINE)
-_ITEM_LINE = re.compile(r"^\s*ITEM\s+@(\S+)\s*$", re.MULTILINE)
+# Aceita tudo o que aceitava antes do rótulo (`AS`, SEP-0004), inclusive recuado: `--per-reference` grava por
+# cima do arquivo cujo ITEM esta linha não reconhece.
+_ITEM_LINE = re.compile(r"^\s*ITEM\s*@\S+(?:\s+AS\b.*)?\s*(?:#.*)?$", re.MULTILINE | re.IGNORECASE)
 
 
 def is_complete_output(content: str) -> bool:

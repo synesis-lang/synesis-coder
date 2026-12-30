@@ -871,14 +871,18 @@ def _strip_markdown_fences(text: str) -> str:
     isso, um modelo que esquece de indentar perde o registro por erro de parse
     — medido em produção com `inclusionai/ling-2.6-flash`.
 
+    Tira também o rótulo (`ITEM @ref AS rótulo`) que o modelo tenha escrito: só a pessoa
+    escreve rótulos (SEP-0004). O `refine` devolve o do ITEM original depois da validação.
+
     É o ponto de passagem obrigatório de todo texto que chega ao validador
     (12 sítios), o que torna a normalização universal sem tocar em cada laço.
     """
     import re
 
     from synesis_coder.block_assembler import normalize_indentation
+    from synesis_coder.item_structure import with_item_label
 
     # Remove ``` ou ```synesis ou ```syn (com ou sem newline após)
     stripped = re.sub(r"^```[a-zA-Z]*\n?", "", text.strip())
     stripped = re.sub(r"\n?```$", "", stripped.strip())
-    return normalize_indentation(stripped.strip())
+    return with_item_label(normalize_indentation(stripped.strip()), None)

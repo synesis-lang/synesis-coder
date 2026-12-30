@@ -25,14 +25,11 @@ zero `unverifiable`.
 
 from __future__ import annotations
 
-import re
 from typing import Iterator, NamedTuple, Optional
 
 from synesis_coder.evidence import extract_abstract_from_bib as _extract_abstract_from_bib
 from synesis_coder.evidence import locate_excerpt as _locate_excerpt
-
-_ITEM_RE = re.compile(r"^ITEM\s+@(\S+)\s*$")
-_END_ITEM_RE = re.compile(r"^END ITEM\s*$")
+from synesis_coder.item_structure import ITEM_END, ITEM_START
 
 
 class AnchorIssue(NamedTuple):
@@ -56,15 +53,15 @@ def _iter_items(content: str) -> Iterator[tuple[str, int, list[str]]]:
     lines = content.splitlines()
     i = 0
     while i < len(lines):
-        m = _ITEM_RE.match(lines[i].rstrip("\r\n"))
+        m = ITEM_START.match(lines[i].rstrip("\r\n"))
         if m:
             start = i
             body: list[str] = []
             i += 1
-            while i < len(lines) and not _END_ITEM_RE.match(lines[i].rstrip("\r\n")):
+            while i < len(lines) and not ITEM_END.match(lines[i].rstrip("\r\n")):
                 body.append(lines[i])
                 i += 1
-            yield m.group(1), start + 1, body
+            yield m.group("bibref"), start + 1, body
         i += 1
 
 
@@ -93,6 +90,11 @@ def _first_value(body_lines: list[str], fields: list[str]) -> Optional[str]:
         if value:
             return value
     return None
+
+
+def count_items(content: str) -> int:
+    """Quantas linhas abrem um ITEM, com e sem rótulo (mesmo sem o END ITEM que o fecha)."""
+    return len(ITEM_START.findall(content or ""))
 
 
 def items_without_excerpt(content: str, fields: list[str]) -> int:

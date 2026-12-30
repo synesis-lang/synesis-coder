@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import logging
 import os
-import re
 import sys
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
@@ -1378,6 +1377,7 @@ def anchor(syn_file, project_path, field, strict, source_dir, literal, json_path
     from synesis_coder.anchor_check import (
         NORMALIZATION,
         check_quotations,
+        count_items,
         format_results,
         items_without_excerpt,
         summarize,
@@ -1407,7 +1407,7 @@ def anchor(syn_file, project_path, field, strict, source_dir, literal, json_path
                        "--source-dir was given.")
 
         content = Path(syn_file).read_text(encoding="utf-8")
-        total = len(re.findall(r"^ITEM\s+@\S+\s*$", content, re.MULTILINE))
+        total = count_items(content)
         # O trecho está nos campos QUOTATION do template (o nome varia por projeto).
         fields = [field] if field else quotation_fields(ctx)
         results = check_quotations(content, bib_content, fields, sources=sources, literal=literal)

@@ -367,6 +367,8 @@ Implements a Self-Refine/Reflexion loop with safety clauses: strict
 non-regression (only accepts a version with a lower `suspicion_score`), a hard
 `--max-iter`, fixed-point/oscillation detection, mandatory structural
 re-validation, and critic ≠ generator models to avoid self-validation bias.
+An ITEM label (`ITEM @ref AS label`, SEP-0004) stays on the rewritten ITEM; labels are
+written by people, not by the model.
 
 ```bash
 synesis-coder refine annotations/smith2024.syn --output smith2024_refined.syn

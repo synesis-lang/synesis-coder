@@ -43,6 +43,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from synesis_coder.item_structure import ITEM_END, ITEM_START
+
 # --- Regex constants ---------------------------------------------------------
 
 # Extrai "key" e "value" de uma linha do tipo: `# $key: value`
@@ -51,11 +53,11 @@ _TAG_RE = re.compile(r"^\s*#\s*\$([\w.]+):\s*(.+)$")
 # Detecta a linha `# REVISION` (com ou sem espaços extras)
 _REVISION_MARKER = re.compile(r"^\s*#\s*REVISION\s*$")
 
-# Detecta início de bloco ITEM na coluna 0, capturando a bibref sem @
-_ITEM_START = re.compile(r"^ITEM\s+@(\S+)")
+# Detecta início de bloco ITEM na coluna 0, com ou sem rótulo; group(1) é a bibref sem @
+_ITEM_START = ITEM_START
 
-# Detecta fim de bloco ITEM na coluna 0
-_END_ITEM = re.compile(r"^END ITEM\s*$")
+# Detecta fim de bloco ITEM na coluna 0, com ou sem comentário depois
+_END_ITEM = ITEM_END
 
 # Detecta início de qualquer bloco de nível raiz (para delimitar o header)
 _ROOT_BLOCK = re.compile(r"^(SOURCE|ITEM|ONTOLOGY|PROJECT|TEMPLATE|END)\b")
