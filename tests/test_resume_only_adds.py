@@ -34,7 +34,7 @@ FIELD topic TYPE CODE
     SCOPE ITEM
 END FIELD
 """
-KEYS = ["s1", "s2", "s3"]
+KEYS = ["s1", "s2", "S3"]
 BIB = "".join(f"@article{{{k},\n  title = {{T}}, year = {{2024}},\n  abstract = {{Costs rose.}}\n}}\n" for k in KEYS)
 
 SOURCE = "SOURCE @s1\n    summary: from a person\nEND SOURCE\n"
@@ -98,13 +98,14 @@ def compiles(files):
 
 @SHARED_FILE
 @pytest.mark.parametrize("text, asked", [
-    pytest.param(ANNOTATED, ["s2", "s3"], id="annotated"),
-    pytest.param(ANNOTATED.replace("SOURCE @", "source @"), ["s2", "s3"], id="lower case"),
-    pytest.param(ANNOTATED.replace("@s1", "@S1"), ["s2", "s3"], id="key in another case"),
-    pytest.param(ITEM + "\n\n\n" + SOURCE, ["s2", "s3"], id="ITEM before its SOURCE"),
-    pytest.param(ITEM.rstrip() + " " + SOURCE, ["s2", "s3"], id="on the line that closes another block"),
-    pytest.param(ANNOTATED.replace("SOURCE @", "source @").replace("\n", "\r\n"), ["s2", "s3"], id="CRLF"),
-    pytest.param("ONTOLOGY trust\nEND ONTOLOGY\n\n" + ANNOTATED, ["s2", "s3"], id="ONTOLOGY before the SOURCE"),
+    pytest.param(ANNOTATED, KEYS[1:], id="annotated"),
+    pytest.param(ANNOTATED.replace("SOURCE @", "source @"), KEYS[1:], id="lower case"),
+    pytest.param(ANNOTATED.replace("@s1", "@S1"), KEYS[1:], id="key in another case"),
+    pytest.param(ANNOTATED.replace("SOURCE @", "source @").replace("@s1", "@S3"), KEYS[:2], id="capital in the .bib"),
+    pytest.param(ITEM + "\n\n\n" + SOURCE, KEYS[1:], id="ITEM before its SOURCE"),
+    pytest.param(ITEM.rstrip() + " " + SOURCE, KEYS[1:], id="on the line that closes another block"),
+    pytest.param(ANNOTATED.replace("SOURCE @", "source @").replace("\n", "\r\n"), KEYS[1:], id="CRLF"),
+    pytest.param("ONTOLOGY trust\nEND ONTOLOGY\n\n" + ANNOTATED, KEYS[1:], id="ONTOLOGY before the SOURCE"),
     pytest.param("ONTOLOGY trust\nEND ONTOLOGY\n", KEYS, id="only an ONTOLOGY"),
     pytest.param("# to discuss with the team", KEYS, id="only a comment, no line break"),
 ])
@@ -137,10 +138,12 @@ def test_per_reference_keeps_a_source_without_items(run):
     assert run(resume=True, per_reference=True) == ([], files)
 
 
-def test_per_reference_keeps_an_annotated_source_in_another_spelling(run):
-    text = ANNOTATED.replace("SOURCE @", "source @")
-    asked, files = run({"s1.syn": text}, resume=True, per_reference=True)
-    assert asked == ["s2", "s3"] and files["s1.syn"] == text
+@pytest.mark.parametrize("name, asked", [
+    pytest.param("S3.syn", KEYS[:2], id="the source of the file"), pytest.param("s1.syn", KEYS, id="another source")])
+def test_per_reference_does_not_code_again_an_annotated_source_in_another_spelling(run, name, asked):
+    text = ANNOTATED.replace("SOURCE @", "source @").replace("@s1", "@S3")
+    coded, files = run({name: text}, resume=True, per_reference=True)
+    assert coded == asked and files[name].startswith(text)
 
 
 def test_per_reference_still_replaces_a_failed_record(run):
@@ -150,9 +153,23 @@ def test_per_reference_still_replaces_a_failed_record(run):
     assert asked == ["s1"] and "$status" not in files["s1.syn"] and compiles(files)
 
 
+def test_per_reference_replaces_a_rejected_answer_with_two_sources(run):
+    asked, files = run({"s1.syn": FAILED + ANNOTATED + "\n" + ANNOTATED}, resume=True, per_reference=True)
+    assert asked == KEYS and "$status" not in files["s1.syn"] and compiles(files)
+
+
+def test_per_reference_without_resume_still_writes_each_file_again(run):
+    run(per_reference=True)
+    asked, files = run(per_reference=True)
+    assert asked == KEYS and compiles(files)
+
+
 @pytest.mark.parametrize("text, asked", [
     pytest.param(FAILED + ANNOTATED + "\n" + ANNOTATED.replace("SOURCE @s1", "source @s2").replace("@s1", "@s2"),
-                 ["s1", "s3"], id="another source after it"),
+                 ["s1", "S3"], id="another source after it"),
+    pytest.param(SOURCE + "\n" + FAILED + ANNOTATED, KEYS, id="after a SOURCE without ITEM"),
+    pytest.param(ANNOTATED.replace("    ", "\t\t\t\t") + "\n" + FAILED + ANNOTATED.replace("@s1", "@s2"), KEYS[1:],
+                 id="after text with tabs"),
     pytest.param(FAILED + ITEM + "\n" + SOURCE, KEYS, id="ITEM before its SOURCE")])
 def test_a_rejected_answer_does_not_count_as_annotated(run, text, asked):
     coded, files = run({"annotations.syn": text}, resume=True)

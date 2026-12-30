@@ -410,6 +410,8 @@ def completed_bibrefs(
             except OSError as exc:
                 logger.warning("Skipping %s on resume: %s", path.name, exc)
                 continue
+            if content.startswith(FAILURE_MARKER):
+                continue  # this file is replaced whole
             if is_complete_output(content) or path.stem.lower() in _annotated(content):
                 # O nome do arquivo é a fonte do bibref; o SOURCE interno pode
                 # divergir se o arquivo foi editado à mão. Exceção: chave com caracteres
