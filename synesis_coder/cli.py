@@ -1353,7 +1353,7 @@ _EPILOG_ANCHOR = _ex(
               help="ITEM field holding the source excerpt. Default: the QUOTATION "
                    "field(s) declared in the template.")
 @click.option("--strict", is_flag=True, default=False,
-              help="Exit with code 1 unless every quotation was found "
+              help="Exit with code 3 unless every quotation was found "
                    "(not found or unverifiable quotations fail).")
 @click.option("--source-dir", "source_dir", default=None,
               type=click.Path(exists=True, file_okay=False, path_type=Path),

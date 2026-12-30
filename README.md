@@ -25,7 +25,7 @@ hardcoded; everything comes from the template. The model proposes; the compiler 
 ## Requirements
 
 - Python 3.10+
-- [synesis](https://github.com/synesis-lang/synesis) ≥ 0.17.0 (installed with the package)
+- [synesis](https://github.com/synesis-lang/synesis) ≥ 0.18.0 (installed with the package)
 - An LLM backend: Anthropic API key (`ANTHROPIC_API_KEY`), or an OpenAI-compatible
   endpoint (Ollama, RunPod, Together AI, etc.)
 
@@ -33,8 +33,8 @@ hardcoded; everything comes from the template. The model proposes; the compiler 
 
 | Package | This version | Requires `synesis` | Python |
 |---|---|---|---|
-| synesis | 0.18.0 | — | ≥3.10 |
-| synesis-coder | 0.17.0 | ≥0.18.0 | ≥3.10 |
+| synesis | 0.19.0 | — | ≥3.10 |
+| synesis-coder | 0.18.0 | ≥0.18.0 | ≥3.10 |
 | synesis-lsp | 0.25.1 | ≥0.16.0 | ≥3.10 |
 | synesis-graph | 0.13.1 | ≥0.16.0 | ≥3.10 |
 
