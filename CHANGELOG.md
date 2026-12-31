@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **`abstract --resume` only adds to the output files.** The text already in a file stays byte for byte, and the
+  new records go at the end. Until now the command rebuilt each file from the records it recognised. With no
+  warning, it lost blocks above the first `SOURCE @ref` it recognised (an ONTOLOGY, an ITEM before its SOURCE,
+  a SOURCE written `source @ref`), a file with only comments, and what somebody saved in the file during the run.
+  With `--per-reference`, only a file that starts with `# $status: failed` is still replaced. Without `--resume`,
+  the single file and `--split-every` also keep what somebody saves in a file after the first batch that writes to it.
+- **`abstract --resume` does not code again a source that already has a SOURCE and an ITEM in the file**, in any
+  spelling the compiler accepts.
 - **`abstract --per-reference` and `dataset` never write over a file that holds another source.** The check now
   reads every SOURCE and ITEM in the file, in any spelling the compiler accepts. Until now it read only the first
   `SOURCE @ref` in the usual spelling, so a source written `source @ref`, one after another SOURCE, or an ITEM
@@ -19,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **`dataset` goes on when the file of a record holds another record.** Only that record fails, with a message that
   names the file and the other key, and before the call to the model. Until now the whole command stopped, after
   paying for the call.
+
+**Check after `--resume --per-reference`:** a SOURCE that has no ITEM used to be replaced. Now it stays, and the
+model's SOURCE is added after it. The project does not compile until one of the two is deleted. The same happens
+to a failed record that has other text above it.
 
 ## [0.18.0] - 2026-12-30
 
