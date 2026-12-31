@@ -19,12 +19,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from synesis.parser.bib_loader import parse_bibtex
+from synesis.parser.lexer import SynesisSyntaxError, parse_string
 
 from synesis_coder import codebook
 from synesis_coder.block_assembler import (
@@ -246,6 +248,7 @@ def _build_failure_block(ctx: dict, bibref: str, reason: str) -> str:
     falha de sucesso) e um SOURCE com os campos REQUIRED preenchidos por
     sentinelas compatíveis com cada tipo.
     """
+    reason = " ".join(reason.split())  # an error with line breaks would leave the comment
     source_fields = ctx.get("source_fields", {})
     required = ctx.get("required_source", [])
 
@@ -343,6 +346,60 @@ def is_complete_output(content: str) -> bool:
         bool(_ITEM_LINE.search(content)) or bool(absence_reason(content)))
 
 
+def _annotated(content: str) -> set[str]:
+    """Bibrefs, in lower case, with a SOURCE and an ITEM in `content`, in any spelling the compiler accepts.
+
+    The compiler's own parser reads the text. Failed records do not count. If it cannot be parsed, the set is empty.
+    """
+    content = content.replace("\t", "    ")  # as the parser does, so that the positions match
+    try:
+        tree = parse_string(content, "")
+    except SynesisSyntaxError:
+        return set()
+    found: Dict[str, set[str]] = {"source_block": set(), "item_block": set()}
+    end, failed = 0, False
+    for block in [child.children[0] for child in tree.children if hasattr(child, "data")]:
+        marked = is_failed_output(content[end:block.meta.start_pos])
+        if marked or block.data == "source_block":
+            failed = marked
+        if block.data in found and not failed:
+            found[block.data].add(block.children[1].lstrip("@").lower())
+        end = block.meta.end_pos
+    return found["source_block"] & found["item_block"]
+
+
+def _failed_call(ctx: dict, bibref: str) -> re.Pattern[str]:
+    """Matches the block written when the call for `bibref` failed, if nobody changed it. The error can be any text."""
+    block = _build_failure_block(ctx, bibref, f"LLM call failed for @{bibref}:").rstrip("\n")
+    mark, error, *source = map(re.escape, block.split("\n"))
+    return re.compile("^" + r"\r?\n".join([mark, error + r"[^\r\n]*", *source]) + r"(?=\r?\n|\Z)", re.MULTILINE)
+
+
+def _add_records(path: Path, records: List[Tuple[str, str]], keep: bool, ctx: dict) -> None:
+    """Adds the (bibref, text) records to `path`, read from the disk now. The text already there stays byte for byte.
+
+    A record takes the place of the failed call of its bibref, if nobody changed it. The others go at the end.
+    With `keep=False`, the file starts from empty.
+    """
+    text = ""
+    if keep and path.exists():
+        with path.open(encoding="utf-8", newline="") as file:
+            text = file.read()
+    line_break = re.search(r"\r?\n", text)
+    newline = line_break.group() if line_break else os.linesep
+    new = []
+    for bibref, output in records:
+        before, *after = _failed_call(ctx, bibref).split(text)
+        if after:
+            text = before + output.rstrip("\n").replace("\n", newline) + "".join(after)
+        else:
+            new.append(output)
+    if new:
+        separator = "" if not text else "\n" if text.endswith("\n") else "\n\n"
+        text += (separator + "\n\n".join(new) + "\n").replace("\n", newline)
+    safe_write_output(path, text, overwrite=True, newline="")
+
+
 def completed_bibrefs(
     output_dir: Path,
     per_reference: bool,
@@ -371,7 +428,9 @@ def completed_bibrefs(
             except OSError as exc:
                 logger.warning("Skipping %s on resume: %s", path.name, exc)
                 continue
-            if is_complete_output(content):
+            if content.startswith(FAILURE_MARKER):
+                continue  # the failed record is replaced
+            if is_complete_output(content) or path.stem.lower() in _annotated(content):
                 # O nome do arquivo é a fonte do bibref; o SOURCE interno pode
                 # divergir se o arquivo foi editado à mão. Exceção: chave com caracteres
                 # trocados por `safe_stem` (achado 1) só volta pelo SOURCE, e só quando o
@@ -390,6 +449,7 @@ def completed_bibrefs(
             except OSError as exc:
                 logger.warning("Skipping %s on resume: %s", path.name, exc)
                 continue
+            done |= _annotated(content)
             for bibref, chunk in _iter_records(content):
                 if is_complete_output(chunk):
                     done.add(bibref)
@@ -407,6 +467,7 @@ def completed_bibrefs(
     # No arquivo único os registros são concatenados. Fatiar por linha em branco
     # partiria blocos ao meio (SOURCE e ITEMs de um mesmo registro são separados
     # por linha vazia); o corte correto é no início de cada SOURCE.
+    done |= _annotated(content)
     for bibref, chunk in _iter_records(content):
         if is_complete_output(chunk):
             done.add(bibref)
@@ -651,6 +712,7 @@ async def _process_batch(
     positions: Optional[List[int]] = None,
     report: Optional[RunReport] = None,
     verifier: Optional[Verifier] = None,
+    resume: bool = False,
 ) -> Tuple[int, int]:
     """Processa um batch de abstracts concorrentemente.
 
@@ -664,7 +726,7 @@ async def _process_batch(
         progress_callback: Callback para atualização de progresso.
         index_base: Índice global da primeira entrada deste batch (recorder).
         total_entries: Total de entradas do corpus (recorder).
-        accumulated: Lista viva com os blocos dos batches anteriores (modo
+        accumulated: Lista viva com os blocos que esta execução já gravou (modo
             arquivo único). Mutada in-place — é o que impede que cada batch
             trunque o trabalho dos anteriores.
         split_every: Registros por arquivo no modo particionado.
@@ -674,6 +736,7 @@ async def _process_batch(
             `--resume` a lista de entradas é filtrada, então o índice local
             deixa de corresponder à posição original — e sem isto o registro
             cairia numa partição diferente da da execução anterior.
+        resume: Se True, o texto que já está nos arquivos fica, desde o primeiro batch.
 
     Returns:
         (total_ok, total_fail)
@@ -757,15 +820,21 @@ async def _process_batch(
                     total_ok -= 1
                     total_fail += 1
                 continue
-            # overwrite=True: o arquivo é do próprio registro e a proteção
-            # contra retrabalho é `--resume`, não confirmação por arquivo.
-            safe_write_output(out_path, output + "\n", overwrite=True)
+            # O arquivo é do próprio registro e a proteção contra retrabalho é
+            # `--resume`, não confirmação por arquivo.
+            # With `--resume`, a file that starts with a failed record is replaced whole, except a failed call that
+            # nobody changed: only its block is replaced.
+            old = out_path.read_text(encoding="utf-8") if resume and out_path.exists() else None
+            keep = old is not None and (
+                not old.startswith(FAILURE_MARKER) or bool(_failed_call(ctx, bibref).match(old)))
+            _add_records(out_path, [item], keep, ctx)
             logger.debug("Escrito: %s", out_path)
 
     elif split_every:
         # Partições: o arquivo de cada registro deriva da sua POSIÇÃO GLOBAL,
         # e o corte é sempre em fronteira de registro — nunca no meio de um
         # bloco, o que produziria .syn inválido.
+        new_by_file: Dict[str, List[Tuple[str, str]]] = {}
         for position, item in enumerate(results):
             if item is None:
                 continue
@@ -773,29 +842,21 @@ async def _process_batch(
                 positions[position] if positions else index_base + position
             )
             filename = split_filename(global_position, split_every)
-            accumulated_by_file.setdefault(filename, []).append(item[1])
+            new_by_file.setdefault(filename, []).append(item)
 
-        for filename in sorted(accumulated_by_file):
-            path = output_dir / filename
-            safe_write_output(
-                path,
-                "\n\n".join(accumulated_by_file[filename]) + "\n",
-                overwrite=True,
-            )
-        logger.debug(
-            "Wrote %d partition(s) to %s",
-            len(accumulated_by_file), output_dir,
-        )
+        for filename, records in new_by_file.items():
+            written = accumulated_by_file.setdefault(filename, [])
+            _add_records(output_dir / filename, records, resume or bool(written), ctx)
+            written.extend(output for _, output in records)
+        logger.debug("Wrote %d partition(s) to %s", len(new_by_file), output_dir)
 
     else:
         # Arquivo único: acumula ENTRE batches. Antes, cada batch truncava o
         # arquivo e só o último sobrevivia — numa campanha de 2.800 restariam
         # 25 anotações. Ver Estudo_Saida_Particionada_e_Incremental §2.
-        accumulated.extend(output for _, output in all_outputs)
         combined_path = output_dir / "annotations.syn"
-        safe_write_output(
-            combined_path, "\n\n".join(accumulated) + "\n", overwrite=True
-        )
+        _add_records(combined_path, all_outputs, resume or bool(accumulated), ctx)
+        accumulated.extend(output for _, output in all_outputs)
         logger.debug("Written: %s (%d records)", combined_path, len(accumulated))
 
     # Relatório (A8): uma linha por registro, depois da gravação do lote.
@@ -1001,12 +1062,13 @@ async def _process_abstract_async(
 
     # 2b. Retomada: filtrar o que já foi processado com sucesso.
     if resume:
-        done = completed_bibrefs(output_dir, per_reference, split_every)
+        # The compiler ignores the case of a bibref.
+        done = {bibref.lower() for bibref in completed_bibrefs(output_dir, per_reference, split_every)}
         if done:
             kept = [
                 (pos, e)
                 for pos, e in zip(positions_all, entries)
-                if e["bibref"] not in done
+                if e["bibref"].lower() not in done
             ]
             positions_all = [pos for pos, _ in kept]
             entries = [e for _, e in kept]
@@ -1076,54 +1138,24 @@ async def _process_abstract_async(
     def _progress(bibref: str, success: bool) -> None:
         batch_progress.mark(success=success, detail=bibref)
 
-    # Blocos já gravados, acumulados entre batches (modo arquivo único).
+    # Blocos gravados por esta execução, acumulados entre batches (modo arquivo único).
     accumulated: List[str] = []
     # Idem para o modo particionado, indexado por nome de arquivo.
     accumulated_by_file: Dict[str, List[str]] = {}
 
     if split_every:
-        if resume:
-            # Semear cada partição com o que já existe: como no arquivo único,
-            # cada gravação reescreve o arquivo inteiro.
-            for path in sorted(output_dir.glob("*.syn")):
-                if not is_split_file(path.name):
-                    continue
-                previous = path.read_text(encoding="utf-8")
-                blocks = [c.rstrip("\n") for _, c in _iter_records(previous)]
-                if blocks:
-                    accumulated_by_file[path.name] = blocks
-            if accumulated_by_file:
-                logger.info(
-                    "Resume: %d partition(s) kept.",
-                    len(accumulated_by_file),
-                )
-        else:
-            existing = [
-                p for p in output_dir.glob("*.syn") if is_split_file(p.name)
-            ]
-            if existing and not overwrite:
-                raise FileExistsError(
-                    f"{len(existing)} partition file(s) already exist in "
-                    f"{output_dir}. Use --overwrite to replace them, or "
-                    "--resume to continue where it stopped."
-                )
+        existing = [p for p in output_dir.glob("*.syn") if is_split_file(p.name)]
+        if existing and not overwrite and not resume:
+            raise FileExistsError(
+                f"{len(existing)} partition file(s) already exist in "
+                f"{output_dir}. Use --overwrite to replace them, or "
+                "--resume to continue where it stopped."
+            )
 
     elif not per_reference:
         combined_path = output_dir / "annotations.syn"
 
-        if resume and combined_path.exists():
-            # Semear o acumulador com o que já está no arquivo: cada batch
-            # reescreve o arquivo inteiro, então sem isto a retomada APAGARIA
-            # o trabalho anterior — o oposto do que --resume promete.
-            previous = combined_path.read_text(encoding="utf-8")
-            accumulated.extend(
-                chunk.rstrip("\n") for _, chunk in _iter_records(previous)
-            )
-            logger.info(
-                "Resume: %d record(s) kept from %s",
-                len(accumulated), combined_path.name,
-            )
-        elif combined_path.exists() and not overwrite:
+        if combined_path.exists() and not overwrite and not resume:
             # Proteção de sobrescrita: verificada UMA vez, antes de gastar
             # qualquer chamada de API. Dentro do loop cada batch grava com
             # overwrite=True, pois o arquivo é da própria execução corrente.
@@ -1172,6 +1204,7 @@ async def _process_abstract_async(
             positions=positions_all[batch_start : batch_start + batch_size],
             report=report,
             verifier=verifier,
+            resume=resume,
         )
         batch_elapsed = time.monotonic() - batch_started
         total_ok += ok

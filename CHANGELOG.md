@@ -19,6 +19,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `temperature`. `--temperature`, `SYNESIS_CODER_TEMPERATURE` and the corrections at 0.0, 0.2 and 0.5 work again
   as documented. Calls without a temperature (Claude 4.7 and later) and the OpenAI-compatible backend do not
   change.
+- **`abstract --resume` only adds to the output files.** The text already in a file stays byte for byte, and the
+  new records go at the end. Until now the command rebuilt each file from the records it recognised. With no
+  warning, it lost blocks above the first `SOURCE @ref` it recognised (an ONTOLOGY, an ITEM before its SOURCE,
+  a SOURCE written `source @ref`), a file with only comments, and what somebody saved in the file during the run.
+  With `--per-reference`, only a file that starts with `# $status: failed` is still replaced. Without `--resume`,
+  the single file and `--split-every` also keep what somebody saves in a file after the first batch that writes to it.
+- **`abstract --resume` replaces a failed call.** The new answer takes the place of the block that the coder wrote
+  when the call to the model failed. Until now, in the single file and with `--split-every`, that block stayed and
+  the answer went to the end of the file: the source was there twice, and the project did not compile. A block that
+  somebody changed stays, but a note at the end of its `# ERROR` line does not. With `--per-reference`, a file that
+  starts with a failed call now keeps the text below it, unless somebody changed the block: then the file is still
+  replaced whole.
+- **An error with more than one line does not break the output file.** When a call failed with such an error, for
+  example the HTML page of a proxy, the compiler could not read the file, and in a project that includes it, the next
+  `--resume` stopped. Now the error is written on one line. In a file that already has this problem, delete
+  everything between the `# ERROR` line and `SOURCE`, blank lines too.
+- **`abstract --resume` does not code again a source that already has a SOURCE and an ITEM in the file**, in any
+  spelling the compiler accepts.
+- **`abstract --per-reference` and `dataset` never write over a file that holds another source.** The check now
+  reads every SOURCE and ITEM in the file, in any spelling the compiler accepts. Until now it read only the first
+  `SOURCE @ref` in the usual spelling, so a source written `source @ref`, one after another SOURCE, or an ITEM
+  without its SOURCE was lost, with no warning. A file that cannot be read, for example because it is not UTF-8,
+  is not written over either.
+- **`dataset` goes on when the file of a record holds another record.** Only that record fails, with a message that
+  names the file and the other key, and before the call to the model. Until now the whole command stopped, after
+  paying for the call.
+
+**Check after `--resume --per-reference`:** a SOURCE that has no ITEM used to be replaced. Now it stays, and the
+model's SOURCE is added after it. The project does not compile until one of the two is deleted. The same happens
+to a failed record that has other text above it, except a failed call that nobody changed.
 
 ## [0.18.0] - 2026-12-30
 
