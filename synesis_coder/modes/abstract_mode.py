@@ -248,6 +248,7 @@ def _build_failure_block(ctx: dict, bibref: str, reason: str) -> str:
     falha de sucesso) e um SOURCE com os campos REQUIRED preenchidos por
     sentinelas compatíveis com cada tipo.
     """
+    reason = " ".join(reason.split())  # an error with line breaks would leave the comment
     source_fields = ctx.get("source_fields", {})
     required = ctx.get("required_source", [])
 
@@ -367,9 +368,17 @@ def _annotated(content: str) -> set[str]:
     return found["source_block"] & found["item_block"]
 
 
-def _append_records(path: Path, outputs: List[str], keep: bool) -> None:
-    """Adds the records to the end of `path`, read from the disk now. The text already there stays byte for byte.
+def _failed_call(ctx: dict, bibref: str) -> re.Pattern[str]:
+    """Matches the block written when the call for `bibref` failed, if nobody changed it. The error can be any text."""
+    block = _build_failure_block(ctx, bibref, f"LLM call failed for @{bibref}:").rstrip("\n")
+    mark, error, *source = map(re.escape, block.split("\n"))
+    return re.compile("^" + r"\r?\n".join([mark, error + r"[^\r\n]*", *source]) + r"(?=\r?\n|\Z)", re.MULTILINE)
 
+
+def _add_records(path: Path, records: List[Tuple[str, str]], keep: bool, ctx: dict) -> None:
+    """Adds the (bibref, text) records to `path`, read from the disk now. The text already there stays byte for byte.
+
+    A record takes the place of the failed call of its bibref, if nobody changed it. The others go at the end.
     With `keep=False`, the file starts from empty.
     """
     text = ""
@@ -377,9 +386,18 @@ def _append_records(path: Path, outputs: List[str], keep: bool) -> None:
         with path.open(encoding="utf-8", newline="") as file:
             text = file.read()
     line_break = re.search(r"\r?\n", text)
-    separator = "" if not text else "\n" if text.endswith("\n") else "\n\n"
-    new = (separator + "\n\n".join(outputs) + "\n").replace("\n", line_break.group() if line_break else os.linesep)
-    safe_write_output(path, text + new, overwrite=True, newline="")
+    newline = line_break.group() if line_break else os.linesep
+    new = []
+    for bibref, output in records:
+        before, *after = _failed_call(ctx, bibref).split(text)
+        if after:
+            text = before + output.rstrip("\n").replace("\n", newline) + "".join(after)
+        else:
+            new.append(output)
+    if new:
+        separator = "" if not text else "\n" if text.endswith("\n") else "\n\n"
+        text += (separator + "\n\n".join(new) + "\n").replace("\n", newline)
+    safe_write_output(path, text, overwrite=True, newline="")
 
 
 def completed_bibrefs(
@@ -411,7 +429,7 @@ def completed_bibrefs(
                 logger.warning("Skipping %s on resume: %s", path.name, exc)
                 continue
             if content.startswith(FAILURE_MARKER):
-                continue  # this file is replaced whole
+                continue  # the failed record is replaced
             if is_complete_output(content) or path.stem.lower() in _annotated(content):
                 # O nome do arquivo é a fonte do bibref; o SOURCE interno pode
                 # divergir se o arquivo foi editado à mão. Exceção: chave com caracteres
@@ -804,17 +822,19 @@ async def _process_batch(
                 continue
             # O arquivo é do próprio registro e a proteção contra retrabalho é
             # `--resume`, não confirmação por arquivo.
-            # With `--resume`, only a file that starts with a failed record is replaced.
-            keep = (resume and out_path.exists()
-                    and not out_path.read_text(encoding="utf-8").startswith(FAILURE_MARKER))
-            _append_records(out_path, [output], keep=keep)
+            # With `--resume`, a file that starts with a failed record is replaced whole, except a failed call that
+            # nobody changed: only its block is replaced.
+            old = out_path.read_text(encoding="utf-8") if resume and out_path.exists() else None
+            keep = old is not None and (
+                not old.startswith(FAILURE_MARKER) or bool(_failed_call(ctx, bibref).match(old)))
+            _add_records(out_path, [item], keep, ctx)
             logger.debug("Escrito: %s", out_path)
 
     elif split_every:
         # Partições: o arquivo de cada registro deriva da sua POSIÇÃO GLOBAL,
         # e o corte é sempre em fronteira de registro — nunca no meio de um
         # bloco, o que produziria .syn inválido.
-        new_by_file: Dict[str, List[str]] = {}
+        new_by_file: Dict[str, List[Tuple[str, str]]] = {}
         for position, item in enumerate(results):
             if item is None:
                 continue
@@ -822,22 +842,21 @@ async def _process_batch(
                 positions[position] if positions else index_base + position
             )
             filename = split_filename(global_position, split_every)
-            new_by_file.setdefault(filename, []).append(item[1])
+            new_by_file.setdefault(filename, []).append(item)
 
-        for filename, outputs in new_by_file.items():
+        for filename, records in new_by_file.items():
             written = accumulated_by_file.setdefault(filename, [])
-            _append_records(output_dir / filename, outputs, keep=resume or bool(written))
-            written.extend(outputs)
+            _add_records(output_dir / filename, records, resume or bool(written), ctx)
+            written.extend(output for _, output in records)
         logger.debug("Wrote %d partition(s) to %s", len(new_by_file), output_dir)
 
     else:
         # Arquivo único: acumula ENTRE batches. Antes, cada batch truncava o
         # arquivo e só o último sobrevivia — numa campanha de 2.800 restariam
         # 25 anotações. Ver Estudo_Saida_Particionada_e_Incremental §2.
-        outputs = [output for _, output in all_outputs]
         combined_path = output_dir / "annotations.syn"
-        _append_records(combined_path, outputs, keep=resume or bool(accumulated))
-        accumulated.extend(outputs)
+        _add_records(combined_path, all_outputs, resume or bool(accumulated), ctx)
+        accumulated.extend(output for _, output in all_outputs)
         logger.debug("Written: %s (%d records)", combined_path, len(accumulated))
 
     # Relatório (A8): uma linha por registro, depois da gravação do lote.

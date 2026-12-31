@@ -17,6 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   a SOURCE written `source @ref`), a file with only comments, and what somebody saved in the file during the run.
   With `--per-reference`, only a file that starts with `# $status: failed` is still replaced. Without `--resume`,
   the single file and `--split-every` also keep what somebody saves in a file after the first batch that writes to it.
+- **`abstract --resume` replaces a failed call.** The new answer takes the place of the block that the coder wrote
+  when the call to the model failed. Until now, in the single file and with `--split-every`, that block stayed and
+  the answer went to the end of the file: the source was there twice, and the project did not compile. A block that
+  somebody changed stays. With `--per-reference`, a file that starts with a failed call now keeps the text below it,
+  unless somebody changed the block: then the file is still replaced whole.
+- **An error with more than one line does not break the output file.** When a call failed with such an error, for
+  example the HTML page of a proxy, the compiler could not read the file, and the next `--resume` stopped. Now the
+  error is written on one line.
 - **`abstract --resume` does not code again a source that already has a SOURCE and an ITEM in the file**, in any
   spelling the compiler accepts.
 - **`abstract --per-reference` and `dataset` never write over a file that holds another source.** The check now
@@ -30,7 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 **Check after `--resume --per-reference`:** a SOURCE that has no ITEM used to be replaced. Now it stays, and the
 model's SOURCE is added after it. The project does not compile until one of the two is deleted. The same happens
-to a failed record that has other text above it.
+to a failed record that has other text above it, except a failed call that nobody changed.
 
 ## [0.18.0] - 2026-12-30
 
