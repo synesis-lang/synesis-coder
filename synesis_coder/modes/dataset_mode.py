@@ -37,7 +37,6 @@ from synesis_coder.block_assembler import (
     with_absence,
 )
 from synesis_coder.concept_index import has_open_term_fields
-from synesis_coder.errors import CoderError
 from synesis_coder.llm_client import LLMClient
 from synesis_coder.modes.abstract_mode import _generate_abstract_syn, abstract_json_fix
 from synesis_coder.progress import BatchProgress
@@ -269,6 +268,19 @@ async def _process_dataset_async(
 
     def _target(bibref: str) -> Path:
         return per_key_path(output_dir, bibref) if per_record else file_in(output_dir, "dataset.syn")
+
+    def _refused(bibref: str) -> bool:
+        """True if the record's file holds another record. Only this record fails, and the file stays as it is."""
+        other = owned_by_other(_target(bibref), bibref) if per_record else None
+        if other is None:
+            return False
+        name = _target(bibref).name
+        logger.error("%s: %s already holds @%s; not overwritten", bibref, name, other)
+        report.record(bibref, execution="failed", structure="rejected",
+                      note=f"not written: {name} already holds @{other}")
+        progress.mark(success=False, detail=f"{bibref} — NOT WRITTEN")
+        return True
+
     # Codebook interno: os registros desta execução não servem de exemplo a si mesmos
     codebook.exclude(ctx, [e["bibref"] for e in entries])
     semaphore = asyncio.Semaphore(concurrent)
@@ -285,10 +297,14 @@ async def _process_dataset_async(
         async with semaphore:
             bibref, text = entry["bibref"], entry["text"]
             context = ("record", index, len(entries), bibref)
+            if _refused(bibref):  # before paying for the call
+                return bibref, False
             try:
                 raw = await _generate_abstract_syn(ctx, bibref, text, llm_client, context)
             except Exception as exc:  # noqa: BLE001
                 logger.error("LLM call failed for %s: %s", bibref, exc)
+                if _refused(bibref):  # the file can change during the call
+                    return bibref, False
                 _write_syn(output_dir, bibref, f"# ERROR: LLM failed for @{bibref}\n# {exc}\n", per_record)
                 logger.info("[%d/%d] %s — ERROR: %s", index + 1, len(entries), bibref, exc)
                 report.record(bibref, execution="failed", output=_target(bibref),
@@ -346,6 +362,8 @@ async def _process_dataset_async(
                     "produced no annotation at all (the .syn has only SOURCE).", bibref,
                 )
 
+            if _refused(bibref):
+                return bibref, False
             _write_syn(output_dir, bibref, final, per_record)
             if ok:
                 report.record(bibref, structure="accepted", output=_target(bibref), items=n_items,
@@ -388,8 +406,6 @@ async def _process_dataset_async(
 def _write_syn(output_dir: Path, bibref: str, content: str, per_record: bool) -> None:
     """Grava o .syn de um registro (um arquivo por registro quando per_record)."""
     target = per_key_path(output_dir, bibref) if per_record else file_in(output_dir, "dataset.syn")
-    if per_record and owned_by_other(target, bibref) is not None:
-        raise CoderError(f"{target.name} already holds another record; not overwritten", code="C003")
     mode = "w" if per_record else "a"
     with open(target, mode, encoding="utf-8") as fh:
         fh.write(content.rstrip() + "\n")
