@@ -20,11 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **`abstract --resume` replaces a failed call.** The new answer takes the place of the block that the coder wrote
   when the call to the model failed. Until now, in the single file and with `--split-every`, that block stayed and
   the answer went to the end of the file: the source was there twice, and the project did not compile. A block that
-  somebody changed stays. With `--per-reference`, a file that starts with a failed call now keeps the text below it,
-  unless somebody changed the block: then the file is still replaced whole.
+  somebody changed stays, but a note at the end of its `# ERROR` line does not. With `--per-reference`, a file that
+  starts with a failed call now keeps the text below it, unless somebody changed the block: then the file is still
+  replaced whole.
 - **An error with more than one line does not break the output file.** When a call failed with such an error, for
-  example the HTML page of a proxy, the compiler could not read the file, and the next `--resume` stopped. Now the
-  error is written on one line.
+  example the HTML page of a proxy, the compiler could not read the file, and in a project that includes it, the next
+  `--resume` stopped. Now the error is written on one line. In a file that already has this problem, delete
+  everything between the `# ERROR` line and `SOURCE`, blank lines too.
 - **`abstract --resume` does not code again a source that already has a SOURCE and an ITEM in the file**, in any
   spelling the compiler accepts.
 - **`abstract --per-reference` and `dataset` never write over a file that holds another source.** The check now
