@@ -19,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the single file and `--split-every` also keep what somebody saves in a file after the first batch that writes to it.
 - **`abstract --resume` does not code again a source that already has a SOURCE and an ITEM in the file**, in any
   spelling the compiler accepts.
+- **`abstract --per-reference` and `dataset` never write over a file that holds another source.** The check now
+  reads every SOURCE and ITEM in the file, in any spelling the compiler accepts. Until now it read only the first
+  `SOURCE @ref` in the usual spelling, so a source written `source @ref`, one after another SOURCE, or an ITEM
+  without its SOURCE was lost, with no warning. A file that cannot be read, for example because it is not UTF-8,
+  is not written over either.
+- **`dataset` goes on when the file of a record holds another record.** Only that record fails, with a message that
+  names the file and the other key, and before the call to the model. Until now the whole command stopped, after
+  paying for the call.
 
 **Check after `--resume --per-reference`:** a SOURCE that has no ITEM used to be replaced. Now it stays, and the
 model's SOURCE is added after it. The project does not compile until one of the two is deleted. The same happens
