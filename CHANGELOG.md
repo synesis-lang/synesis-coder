@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A new install can call the default Claude model again.** With `anthropic` 1.0.0 (2026-08-20) or newer, every
+  call to `claude-opus-4-6` (the default) stopped with a `TypeError` before it was sent, because the library
+  removed the `temperature` argument. The same happened with the other Claude models that get a temperature from
+  the coder: those up to 4.6, and most names that are not in its table. The coder now sends the value in the body
+  of the request and, only in these calls, asks for API version `2023-06-01`, because `2026-10-21` refuses
+  `temperature`. `--temperature`, `SYNESIS_CODER_TEMPERATURE` and the corrections at 0.0, 0.2 and 0.5 work again
+  as documented. Calls without a temperature (Claude 4.7 and later) and the OpenAI-compatible backend do not
+  change.
+
 ## [0.18.0] - 2026-12-30
 
 **Read first:** `anchor` now checks ITEMs that it used to skip (see Added and Fixed). A project where

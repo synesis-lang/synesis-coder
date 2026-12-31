@@ -1441,6 +1441,12 @@ class LLMClient:
     def _anthropic_create(self, kwargs: dict):
         """`messages.create`, ou streaming quando o max_tokens exige (mesmo resultado)."""
         client: Any = self._client  # anthropic.Anthropic neste backend
+        if "temperature" in kwargs:
+            # anthropic 1.0 removed this argument, and API version 2026-10-21, the one that
+            # anthropic 2.0 asks for, refuses the field on every model.
+            kwargs = dict(kwargs)
+            kwargs["extra_body"] = {"temperature": kwargs.pop("temperature")}
+            kwargs["extra_headers"] = {"anthropic-version": "2023-06-01"}
         if kwargs.get("max_tokens", 0) > self._NONSTREAMING_MAX_TOKENS:
             with client.messages.stream(**kwargs) as stream:
                 return stream.get_final_message()
